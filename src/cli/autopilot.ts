@@ -1,6 +1,6 @@
 import { budgetNames, isEndedState, listAutopilots, readAutopilot, stateNames } from '../core/autopilot.ts';
 import type { AutopilotRun, AutopilotStartOptions } from '../core/autopilot.ts';
-import { reconcileAutopilot, resumeAutopilot, startAutopilot, stopAutopilot } from '../core/autopilot-engine.ts';
+import { engineRecoveryWaitUntil, reconcileAutopilot, resumeAutopilot, startAutopilot, stopAutopilot } from '../core/autopilot-engine.ts';
 import { alive } from '../core/fsx.ts';
 import { localTime, table } from './format.ts';
 
@@ -19,6 +19,8 @@ function usedText(run: AutopilotRun): string {
 }
 function progress(run: AutopilotRun): string {
   if (isEndedState(run.state)) return '—';
+  const until = engineRecoveryWaitUntil(run);
+  if (until !== undefined) return `推进进程不在，等待 ${new Date(until).toISOString()} 原执行权到期后运行 xagents autopilot resume ${run.id}`;
   if (!Number.isInteger(run.pid) || !alive(run.pid, run.pidSince)) return `推进进程不在，运行 xagents autopilot resume ${run.id} 接着走`;
   return `推进进程 ${run.pid}`;
 }

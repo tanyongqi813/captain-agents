@@ -1,0 +1,12 @@
+# Implementation Report — TASK-026 / attempt-16
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/queue-consent.ts, src/core/offline-queue.ts, test/task-plan.test.ts
+- completed_scope: 专门动作记录→绑定consent来源的同一epoch→预留/唯一run→原engine实际自有Node→自然结束或预算/撤销收尾→终态审计的显式离线整合。assertOfflineQueueConsent校验模式/原指纹/精确scope/期限/撤销/当前项目实址/政策；epoch源指纹包含consent。创建/新预留/绑定/permit重验；一份consent只一个epoch，同输入冷竞争认同epoch，异输入拒绝，不能以新epoch清预算。
+- remaining_gaps: 仅offline_fixture+原显式执行依赖，正式记录仍enabled=false/activation=blocked；真实运行授权/公平并行/资源租约/正式依赖与集成未完，整Task不通过。
+- anchors_touched: assertOfflineQueueConsent; Epoch/scope/checked/createOfflineQueueEpoch/reserveOfflineQueue/bindOfflineQueueRun/offlineQueuePermit; 同意绑定离线整链测试。
+- verification: planning PASS；初三整链PASS5.600秒；初五负例4/5 FAIL1.658秒，policy夹具只写enabled被旧effectiveWorkers当坏配置回退，一次纠偏使用完整合法policy并先assert已禁用；随后8/8 PASS7.088秒+四工程types/diff PASS。为补齐真实冷首次竞争/worker落盘而run未存的中断，更新三个整链夹具，最终3/3 PASS5.546秒；五负例代码未变沿用最近通过证据。旧无绑定预留race/绑定cold/终态done受影响3/3 PASS3.781秒。latest_code_covered: yes，types覆盖src而不包含test，最后仅测试变化不重复types。
+- active_findings: none。一次纠偏已用，没有放宽断言或改旧policy语义。
+- scope_or_baseline_notes: 最新三个整链均走真实专门桥/原API与原engine，自有Node实际退出、start1、报告/用量/patch/terminal.halted保持，冷重读run与账本字节不变；budget中断后两冷推进只认领同job。错误指纹/扩大scope/过期/空绑定/非fixture拒绝；记录撤销/合法禁用policy/项目改址/坏记录在bind前拒绝，无run，账本字节与预扣不变。新预留历史replay仅原false收据不新准入。各阶段快照校验非跨记录原子授权，撤销snapshot之后依赖下一step/既有deadline，不承诺瞬时取消/宿主退出硬截止/任意子孙退出。旧无consent夹具仅兼容测试模式，不代表生产旁路。无真实模型网络密钥收费/安装部署/提交push。

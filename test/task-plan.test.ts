@@ -7,6 +7,7 @@ import { context, exec } from './helpers.ts';
 import { CAPSULE_SECTIONS, MAX_ACCEPTANCE_ITEMS, MAX_LIST_BYTES, MAX_TASKS, TASK_SECTIONS, capsuleFingerprint, parseDependencies, parseTaskSpec, readDispatchCapsule, readHandoffReport, readTaskPlan, resolveTaskSpec, sourceAnchors } from '../src/core/task-plan.ts';
 import { addProject } from '../src/core/project.ts';
 import { ensureHome } from '../src/core/paths.ts';
+import { readyTask } from '../src/core/plan-dispatch.ts';
 import { buildView } from '../src/core/view.ts';
 
 // 任务规划识别（docs/tasks/TASK-005.md）：只读、路径边界、状态/依赖校验、单项目损坏隔离。
@@ -618,6 +619,30 @@ function readyRepo(t: TestContext, capsule: string | null) {
   });
 }
 
+test('父子关系派发入口：真实文档视图和胶囊/readyTask同闸，坏关系全局禁派', async t => {
+  const parent = legalCapsule('TASK-001'), child = legalCapsule('TASK-002'), fingerprint = capsuleFingerprint(parent);
+  const relation = { schema: 1, parent: 'TASK-001', attempt: '01', capsule: fingerprint, join: 'independent-review',
+    children: [{ taskId: 'TASK-002', node: 'one', dependsOn: [] }] };
+  const add = (text: string, header: string) => text.replace(/(?=^##[ \t])/m, header + '\n\n');
+  const parentSpec = add(fullContractSpec('TASK-001'), `- split_relation: \`${JSON.stringify(relation)}\``);
+  const c = await repoWith(t, {
+    'docs/TASK_LIST.md': contractList([contractRow('TASK-001', '契约任务', 'READY', 'none', '01'), contractRow('TASK-002', '契约任务', 'READY', 'none', '01')]),
+    'docs/tasks/TASK-001.md': parentSpec,
+    'docs/tasks/TASK-002.md': add(fullContractSpec('TASK-002'), `- parent_task: \`TASK-001\`\n- parent_capsule: \`${fingerprint}\``),
+    'docs/execution/TASK-001/attempt-01.md': parent, 'docs/execution/TASK-002/attempt-01.md': child,
+  });
+  const beforeHome = process.env.XAGENTS_HOME;
+  process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (beforeHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = beforeHome; });
+  await ensureHome(); await addProject('split-view', c.repo, {});
+  const plan = await readTaskPlan({ name: 'split-view', repo: c.repo });
+  assert.deepEqual(plan.ready, []); assert.ok(plan.tasks.every(task => !task.ready));
+  for (const id of ['TASK-001', 'TASK-002']) { await assert.rejects(readDispatchCapsule(c.repo, id), /不能派发/); await assert.rejects(readyTask('split-view', id), /不能派发/); }
+  await writeFile(join(c.repo, 'docs/tasks/TASK-001.md'), parentSpec.replace(fingerprint, 'b'.repeat(64)));
+  const broken = await readTaskPlan({ name: 'split-view', repo: c.repo });
+  assert.deepEqual(broken.ready, []); assert.ok(broken.tasks.every(task => task.problems.some(p => /源版本无效/.test(p))));
+});
+
 test('契约齐全时任务进入 dispatchable，派发胶囊读出原文与指纹', async t => {
   const capsule = legalCapsule('TASK-001');
   const c = await readyRepo(t, capsule);
@@ -705,4 +730,595 @@ test('胶囊指向仓库外时按读取安全拒绝，不把链接目标当正�
   assert.deepEqual(report.dispatchable, []);
   assert.ok(report.diagnostics.some(item => item.severity === 'error' && item.code.startsWith('CAPSULE_')));
   await assert.rejects(readDispatchCapsule(c.repo, 'TASK-001'), /现在不能派发/);
+});
+
+test('离线授权队列预览：实际读取契约/缺授权/范围预算/活动资格与精确写集，默认不启用', async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), project = { name: 'demo', repo: c.repo };
+  const oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  const { offlineQueue } = { offlineQueue: { mode: 'offline_fixture' as const, project: project.name,
+    now: '2026-10-31T03:00:00Z', grant: { projects: ['demo'], concurrency: 2, attempts: 3, minutes: 30,
+      writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: '2026-10-31T04:00:00Z', stopOnError: true as const },
+    used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] } };
+  const before = await readFile(c.repo + '/docs/execution/TASK-001/attempt-01.md', 'utf8');
+  const plain = await readHandoffReport(c.repo); assert.equal('queuePreview' in plain, false);
+  const preview = await readHandoffReport(c.repo, { offlineQueue }); assert.deepEqual(preview.dispatchable, plain.dispatchable);
+  assert.equal(preview.queuePreview!.executable, false); assert.equal(preview.queuePreview!.reason, 'candidate');
+  assert.deepEqual(preview.queuePreview!.candidates[0], { taskId: 'TASK-001', attempt: '01', capsule: 'docs/execution/TASK-001/attempt-01.md', fingerprint: capsuleFingerprint(cap), files: ['src/a.ts'] });
+  assert.deepEqual(await readHandoffReport(c.repo, { offlineQueue }), preview);
+  const frozen = structuredClone(offlineQueue), pending = readHandoffReport(c.repo, { offlineQueue: frozen }); frozen.grant.projects.length = 0;
+  assert.deepEqual(await pending, preview);
+  const missing = { ...offlineQueue, project: 'unregistered', grant: { ...offlineQueue.grant, projects: ['unregistered'] } };
+  assert.equal((await readHandoffReport(c.repo, { offlineQueue: missing })).queuePreview!.reason, 'scope');
+  const cases = [
+    { ...offlineQueue, grant: null },
+    { ...offlineQueue, project: 'other' },
+    { ...offlineQueue, now: offlineQueue.grant.expires },
+    { ...offlineQueue, used: { attempts: 3, seconds: 0 } },
+    { ...offlineQueue, used: { attempts: 0, seconds: 1800 } },
+    { ...offlineQueue, activeTasks: ['TASK-002'] },
+    { ...offlineQueue, grant: { ...offlineQueue.grant, reviewers: ['codex:high'] } },
+    { ...offlineQueue, grant: { ...offlineQueue.grant, stopOnError: false } },
+  ];
+  for (const input of cases) assert.deepEqual((await readHandoffReport(c.repo, { offlineQueue: input as typeof offlineQueue })).queuePreview!.candidates, []);
+  assert.equal(await readFile(join(c.repo, 'docs/execution/TASK-001/attempt-01.md'), 'utf8'), before);
+  await writeFile(join(c.repo, 'docs/execution/TASK-001/attempt-01.md'), cap.replace('src/a.ts', 'src/**'));
+  assert.equal((await readHandoffReport(c.repo, { offlineQueue })).queuePreview!.reason, 'empty');
+  await writeFile(join(c.repo, 'docs/execution/TASK-001/attempt-01.md'), cap.replace('`READY`', '`CLAIMED`'));
+  assert.deepEqual((await readHandoffReport(c.repo, { offlineQueue })).queuePreview!.candidates, []);
+});
+
+test('离线授权队列预览：实际自治与普通任务登记收窄草案，坏记录不能被静默跳过', async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  const input = { mode: 'offline_fixture' as const, project: 'demo', now: '2026-10-31T04:00:00Z',
+    grant: { projects: ['demo'], concurrency: 2, attempts: 3, minutes: 30, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: '2026-11-01T04:00:00Z', stopOnError: true as const },
+    used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  const read = async () => (await readHandoffReport(c.repo, { offlineQueue: input })).queuePreview!;
+  const { advance, autopilotDir, createAutopilot, updateAutopilot } = await import('../src/core/autopilot.ts');
+  const { rm } = await import('node:fs/promises');
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-001', who: ['codex:high'] });
+  const file = join(autopilotDir(run.id), 'run.json'), before = await readFile(file, 'utf8');
+  const busy = await read(); assert.equal(busy.reason, 'busy'); assert.equal(busy.observation!.activeRuns, 1); assert.deepEqual(input.activeTasks, []);
+  assert.equal(await readFile(file, 'utf8'), before, '只读观察不修正登记');
+  await updateAutopilot(run.id, r => { r.elapsedSeconds = 12; advance(r, { kind: 'stop' }); });
+  const idle = await read(); assert.equal(idle.reason, 'candidate'); assert.equal(idle.observation!.recordedSeconds, 12);
+  assert.equal(idle.observation!.budgetScope, 'unbound'); assert.equal(input.used.seconds, 0, '历史用量不是当前授权预算');
+  const jobDir = join(c.home, 'jobs', 'fixture-ordinary'); await mkdir(jobDir);
+  const job = { id: 'fixture-ordinary', who: 'codex', project: 'demo', repo: c.repo, created: input.now, state: 'running' };
+  await writeFile(join(jobDir, 'job.json'), JSON.stringify(job));
+  assert.equal((await read()).observation!.activeJobs, 1); assert.equal((await read()).reason, 'busy');
+  await writeFile(join(jobDir, 'job.json'), '{'); assert.equal((await read()).reason, 'observation');
+  await writeFile(join(jobDir, 'job.json'), JSON.stringify({ ...job, state: 'done', repo: c.temp })); assert.equal((await read()).reason, 'observation');
+  await writeFile(join(jobDir, 'job.json'), JSON.stringify({ ...job, state: 'done', project: 'unknown' })); assert.equal((await read()).reason, 'observation');
+  await rm(join(jobDir, 'job.json')); assert.equal((await read()).reason, 'observation');
+  await rm(jobDir, { recursive: true });
+  const saved = await readFile(file, 'utf8'); await writeFile(file, '{'); assert.equal((await read()).reason, 'observation');
+  await writeFile(file, saved); assert.equal((await read()).reason, 'candidate');
+  const outside = join(c.temp, 'outside-run.json'); await writeFile(outside, saved); await rm(file); await symlink(outside, file);
+  assert.equal((await read()).reason, 'observation');
+  assert.equal('queuePreview' in await readHandoffReport(c.repo), false, '默认读取不受无关运行坏登记影响');
+  assert.equal(await readFile(outside, 'utf8'), saved); assert.equal(await readFile(join(c.repo, 'docs/execution/TASK-001/attempt-01.md'), 'utf8'), cap);
+});
+
+for (const mode of ['race', 'source', 'budget', 'broken', 'expired'] as const) test(`离线授权周期预留：${mode}`, async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  const { randomUUID } = await import('node:crypto');
+  const { createOfflineQueueEpoch, readOfflineQueueEpoch, reserveOfflineQueue } = await import('../src/core/offline-queue.ts');
+  const draft = { mode: 'offline_fixture' as const, project: 'demo', now: '2026-10-31T04:30:00Z',
+    grant: { projects: ['demo'], concurrency: 2, attempts: 1, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: '2026-11-01T04:30:00Z', stopOnError: true as const },
+    used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  const epoch = await createOfflineQueueEpoch(draft), file = join(c.home, 'offline-queue-epochs', `${epoch.id}.json`);
+  const bytes = await readFile(file, 'utf8'), request = { mode: 'offline_fixture' as const, epoch, request: randomUUID(),
+    taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: 30, now: '2026-10-31T04:31:00Z' };
+  if (mode === 'race') {
+    const requests = [request, { ...request, request: randomUUID() }];
+    const code = (input: typeof request) => `import {reserveOfflineQueue} from ${JSON.stringify(new URL('../src/core/offline-queue.ts', import.meta.url).href)};try{process.stdout.write(JSON.stringify(await reserveOfflineQueue(${JSON.stringify(input)})))}catch(e){process.stdout.write(JSON.stringify({error:e.message}))}`;
+    const results = await Promise.all(requests.map(input => exec(process.execPath, ['--input-type=module', '-e', code(input)], c.repo, c.env)));
+    results.forEach(r => assert.equal(r.code, 0, r.stderr));
+    const values = results.map(r => JSON.parse(r.stdout)), winner = values.findIndex(r => r.kind === 'reserved');
+    assert.notEqual(winner, -1); assert.equal(values.filter(r => r.kind === 'reserved').length, 1); assert.equal(values.filter(r => r.error).length, 1);
+    const stored = await readOfflineQueueEpoch(epoch); assert.equal(stored.reservations.length, 1); assert.equal(stored.reservations[0].seconds, 30); assert.equal(stored.reservations[0].executable, false);
+    const replay = await exec(process.execPath, ['--input-type=module', '-e', code(requests[winner])], c.repo, c.env);
+    assert.equal(replay.code, 0, replay.stderr); assert.equal(JSON.parse(replay.stdout).kind, 'replay');
+    assert.deepEqual(JSON.parse(replay.stdout).receipt, values[winner].receipt);
+    const after = await readFile(file, 'utf8');
+    await assert.rejects(reserveOfflineQueue({ ...requests[winner], seconds: 31 }), /内容不同/);
+    await assert.rejects(reserveOfflineQueue({ ...request, request: randomUUID() }), /预算不足/);
+    assert.equal(await readFile(file, 'utf8'), after);
+    const another = await createOfflineQueueEpoch(draft);
+    await assert.rejects(reserveOfflineQueue({ ...request, epoch: another, request: randomUUID() }), /未终结|停派/);
+    await writeFile(join(c.repo, 'docs/execution/TASK-001/attempt-01.md'), cap + '\n源已改变\n');
+    const historical = await reserveOfflineQueue(requests[winner]); assert.equal(historical.kind, 'replay'); assert.equal(historical.receipt.executable, false);
+  } else if (mode === 'source') {
+    await writeFile(join(c.repo, 'docs/execution/TASK-001/attempt-01.md'), cap + '\n源已改变\n');
+    await assert.rejects(reserveOfflineQueue(request), /候选来源/); assert.equal(await readFile(file, 'utf8'), bytes);
+  } else if (mode === 'budget') {
+    await assert.rejects(reserveOfflineQueue({ ...request, seconds: 61 }), /预算不足/); assert.equal(await readFile(file, 'utf8'), bytes);
+  } else if (mode === 'expired') {
+    await assert.rejects(reserveOfflineQueue({ ...request, now: draft.grant.expires }), /期限/);
+    await assert.rejects(reserveOfflineQueue({ ...request, now: '2026-10-31T04:29:00Z' }), /时钟/); assert.equal(await readFile(file, 'utf8'), bytes);
+  } else {
+    const bad = JSON.parse(bytes); bad.input.grant.attempts = 99; await writeFile(file, JSON.stringify(bad));
+    const corrupted = await readFile(file, 'utf8'); await assert.rejects(reserveOfflineQueue(request), /校验失败/); assert.equal(await readFile(file, 'utf8'), corrupted);
+    await writeFile(file, bytes); assert.equal((await readOfflineQueueEpoch(epoch)).reservations.length, 0);
+  }
+  assert.deepEqual(await c.jobs(), []); assert.equal((await readHandoffReport(c.repo)).queuePreview, undefined);
+});
+
+for (const mode of ['cold', 'source', 'baseline'] as const) test(`离线预留绑定运行：${mode}`, async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  await mkdir(join(c.repo, 'src/core'), { recursive: true }); await writeFile(join(c.repo, 'src/core/anchor-one.ts'), '// fixture anchor\n');
+  if (mode !== 'baseline') { await c.git(['add', '.']); await c.git(['commit', '-m', 'offline queue fixture only']); }
+  const { randomUUID } = await import('node:crypto');
+  const { createOfflineQueueEpoch, reserveOfflineQueue, bindOfflineQueueRun, readOfflineQueueEpoch } = await import('../src/core/offline-queue.ts');
+  const { listAutopilots, autopilotDir } = await import('../src/core/autopilot.ts');
+  const { stepAutopilot } = await import('../src/core/autopilot-engine.ts');
+  const draft = { mode: 'offline_fixture' as const, project: 'demo', now: '2026-10-31T05:00:00Z',
+    grant: { projects: ['demo'], concurrency: 2, attempts: 1, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: '2026-11-01T05:00:00Z', stopOnError: true as const },
+    used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  const epoch = await createOfflineQueueEpoch(draft), request = randomUUID();
+  await reserveOfflineQueue({ mode: 'offline_fixture', epoch, request, taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: 30, now: '2026-10-31T05:01:00Z' });
+  const q = { mode: 'offline_fixture' as const, epoch, request, writer: 'codex:high', reviewer: 'codex-luna:high', now: '2026-10-31T05:02:00Z' };
+  if (mode === 'source') {
+    await writeFile(join(c.repo, 'docs/execution/TASK-001/attempt-01.md'), cap + '\nchanged\n');
+    await assert.rejects(bindOfflineQueueRun(q), /来源/); assert.equal((await listAutopilots()).runs.length, 0);
+    assert.equal((await readOfflineQueueEpoch(epoch)).reservations[0].runStage, undefined);
+  } else if (mode === 'baseline') {
+    await assert.rejects(bindOfflineQueueRun(q), /起点|提交/);
+    assert.equal((await listAutopilots()).runs.length, 0);
+    assert.equal((await readOfflineQueueEpoch(epoch)).reservations[0].runStage, 'preparing');
+    await assert.rejects(bindOfflineQueueRun(q), /事实不明/);
+  } else {
+    await assert.rejects(bindOfflineQueueRun(q, async () => { throw new Error('fixture: run saved before ledger'); }), /run saved/);
+    assert.equal((await readOfflineQueueEpoch(epoch)).reservations[0].runStage, 'preparing');
+    assert.equal((await listAutopilots()).runs.length, 1);
+    const code = `import {bindOfflineQueueRun} from ${JSON.stringify(new URL('../src/core/offline-queue.ts', import.meta.url).href)};process.stdout.write(JSON.stringify(await bindOfflineQueueRun(${JSON.stringify(q)})));`;
+    const cold = await Promise.all([1, 2].map(() => exec(process.execPath, ['--input-type=module', '-e', code], c.repo, c.env)));
+    for (const r of cold) assert.equal(r.code, 0, r.stderr);
+    assert.deepEqual(JSON.parse(cold[0].stdout), JSON.parse(cold[1].stdout));
+    const stored = await readOfflineQueueEpoch(epoch), run = (await listAutopilots()).runs[0];
+    assert.equal(stored.reservations.length, 1); assert.equal(stored.reservations[0].seconds, 30); assert.equal(stored.reservations[0].run, run.id); assert.equal(stored.reservations[0].runStage, 'bound');
+    assert.equal(run.offlineQueue!.source, capsuleFingerprint(cap)); assert.equal(run.offlineQueue!.request, request);
+    const bytes = await readFile(join(autopilotDir(run.id), 'run.json'), 'utf8'); let starts = 0, finds = 0;
+    await assert.rejects(stepAutopilot(run.id, { start: async () => { starts++; return { jobs: [] }; }, find: async () => { finds++; return null; } }), /离线队列登记不能启动/);
+    assert.equal(starts, 0); assert.equal(finds, 0); assert.equal(await readFile(join(autopilotDir(run.id), 'run.json'), 'utf8'), bytes);
+    await assert.rejects(bindOfflineQueueRun({ ...q, writer: 'grok:high' }), /范围/);
+    assert.equal((await listAutopilots()).runs.length, 1);
+  }
+  assert.deepEqual(await c.jobs(), []);
+});
+
+for (const mode of ['cold-budget', 'source', 'foreign-stop', 'foreign-job', 'wrong-token', 'broken-job', 'find-error', 'revoked-before-start', 'revoked-running'] as const) test(`离线周期执行：${mode}`, async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  await mkdir(join(c.repo, 'src/core'), { recursive: true }); await writeFile(join(c.repo, 'src/core/anchor-one.ts'), '// fixture anchor\n');
+  await c.git(['add', '.']); await c.git(['commit', '-m', 'offline execution fixture only']);
+  const { randomUUID } = await import('node:crypto'), { spawn } = await import('node:child_process');
+  const { createOfflineQueueEpoch, reserveOfflineQueue, bindOfflineQueueRun, readOfflineQueueEpoch, revokeOfflineQueueEpoch } = await import('../src/core/offline-queue.ts');
+  const { readAutopilot, autopilotDir } = await import('../src/core/autopilot.ts');
+  const { stepAutopilot } = await import('../src/core/autopilot-engine.ts');
+  const { assertAutopilotWorktree } = await import('../src/core/autopilot-worktree.ts');
+  const { selection } = await import('../src/core/workers.ts');
+  const { until } = await import('./helpers.ts');
+  const draft = { mode: 'offline_fixture' as const, project: 'demo', now: '2026-10-31T05:00:00Z',
+    grant: { projects: ['demo'], concurrency: 2, attempts: 1, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: '2026-11-01T05:00:00Z', stopOnError: true as const },
+    used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  const epoch = await createOfflineQueueEpoch(draft), request = randomUUID();
+  await reserveOfflineQueue({ mode: 'offline_fixture', epoch, request, taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: 30, now: '2026-10-31T05:01:00Z' });
+  const bound = await bindOfflineQueueRun({ mode: 'offline_fixture', epoch, request, writer: 'codex:high', reviewer: 'codex-luna:high', now: '2026-10-31T05:02:00Z' });
+  let now = Date.parse('2026-10-31T05:03:00Z'), starts = 0; const jobId = 'fixture-queue-execution', file = join(c.home, 'jobs', jobId, 'job.json'), observed = join(c.temp, 'observed-queue-text');
+  let child: ReturnType<typeof spawn> | undefined;
+  const kill = async () => { if (child && child.exitCode === null && child.signalCode === null) { const ended = new Promise<void>(r => child!.once('exit', () => r())); child.kill(); await ended; } };
+  t.after(kill);
+  const deps = { offlineQueueExecution: true as const, now: () => now,
+    find: async (_r: unknown, a: { token: string }) => { try { return JSON.parse(await readFile(file, 'utf8')).autopilot.token === a.token ? [jobId] : null; } catch { return null; } },
+    stopJob: async () => { await kill(); const j = JSON.parse(await readFile(file, 'utf8')); await writeFile(file, JSON.stringify({ ...j, state: 'stopped', ended: new Date(now).toISOString() })); },
+    start: async (intent: { run: string; token: string; who: string[]; prompt?: string }, signal?: AbortSignal) => {
+      starts++; assert.equal(intent.prompt, cap);
+      const run = await readAutopilot(intent.run), tree = await assertAutopilotWorktree(run, 'writer');
+      child = spawn(process.execPath, ['--input-type=module', '-e', `import{readFileSync,writeFileSync}from'node:fs';writeFileSync(${JSON.stringify(observed)},readFileSync(0,'utf8'));setInterval(()=>{},1000)`], { cwd: tree.worktree, stdio: ['pipe', 'ignore', 'ignore'] });
+      signal?.addEventListener('abort', () => { child?.kill(); }, { once: true }); child.stdin!.end(intent.prompt);
+      await until(() => readFile(observed, 'utf8').catch(() => ''), x => x === cap);
+      await mkdir(dirname(file)); await writeFile(file, JSON.stringify({ id: jobId, project: run.project, repo: run.repo, ...selection(intent.who[0]),
+        worktree: tree.worktree, state: 'running', created: new Date(now).toISOString(), pid: child.pid, autopilotRole: 'writer', autopilot: { run: run.id, token: intent.token } }));
+      throw new Error('fixture: queue job before run save');
+    } };
+  await assert.rejects(stepAutopilot(bound.run), /离线队列登记不能启动/);
+  if (mode === 'source' || mode === 'revoked-before-start') {
+    if (mode === 'revoked-before-start') await revokeOfflineQueueEpoch({ mode: 'offline_fixture', epoch, now: new Date(now).toISOString() });
+    else await writeFile(join(c.repo, 'docs/execution/TASK-001/attempt-01.md'), cap + '\nchanged\n');
+    assert.equal(await stepAutopilot(bound.run, deps), 'ended'); assert.equal(starts, 0); assert.deepEqual(await c.jobs(), []);
+  } else {
+    await assert.rejects(stepAutopilot(bound.run, deps), /queue job before run save/);
+    const execution = (await readOfflineQueueEpoch(epoch)).reservations[0].execution!; assert.equal(execution.starting, true);
+    const code = `import {stepAutopilot} from ${JSON.stringify(new URL('../src/core/autopilot-engine.ts', import.meta.url).href)};import{readFile}from'node:fs/promises';process.stdout.write(await stepAutopilot(${JSON.stringify(bound.run)},{offlineQueueExecution:true,now:()=>${now},find:async(r,a)=>JSON.parse(await readFile(${JSON.stringify(file)},'utf8')).autopilot.token===a.token?[${JSON.stringify(jobId)}]:null,start:async()=>{throw new Error('duplicate start')},stopJob:async()=>{throw new Error('unexpected stop')}}));`;
+    const cold = await Promise.all([1, 2].map(() => exec(process.execPath, ['--input-type=module', '-e', code], c.repo, c.env)));
+    cold.forEach(r => { assert.equal(r.code, 0, r.stderr); assert.equal(r.stdout, 'waiting'); }); assert.equal(starts, 1);
+    assert.equal(await readFile(observed, 'utf8'), cap); assert.deepEqual((await readAutopilot(bound.run)).action!.jobs, [jobId]);
+    if (mode === 'revoked-running') {
+      now += 1000;
+      const before = (await readOfflineQueueEpoch(epoch)).reservations;
+      const result = await revokeOfflineQueueEpoch({ mode: 'offline_fixture', epoch, now: new Date(now).toISOString() });
+      assert.equal(result.kind, 'revoked');
+      assert.deepEqual((await readOfflineQueueEpoch(epoch)).reservations, before);
+      await assert.rejects(bindOfflineQueueRun({ mode: 'offline_fixture', epoch, request, writer: 'codex:high', reviewer: 'codex-luna:high', now: new Date(now).toISOString() }), /撤销/);
+    } else now += 31000;
+    if (['foreign-stop', 'foreign-job', 'wrong-token', 'broken-job', 'find-error'].includes(mode)) {
+      const stopped: string[] = [], otherFile = join(c.home, 'jobs', 'unrelated-job', 'job.json');
+      let other: ReturnType<typeof spawn> | undefined, otherBytes = '';
+      if (mode === 'foreign-job' || mode === 'wrong-token') {
+        other = spawn(process.execPath, ['--input-type=module', '-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
+        t.after(async () => { if (other!.exitCode === null && other!.signalCode === null) { const ended = new Promise<void>(r => other!.once('exit', () => r())); other!.kill(); await ended; } });
+        const j = JSON.parse(await readFile(file, 'utf8'));
+        otherBytes = JSON.stringify({ ...j, id: 'unrelated-job', pid: other.pid, autopilot: { run: mode === 'wrong-token' ? bound.run : '0101-0000-auto', token: randomUUID() } });
+        await mkdir(dirname(otherFile)); await writeFile(otherFile, otherBytes);
+      } else if (mode === 'broken-job') { await mkdir(dirname(otherFile)); otherBytes = '{'; await writeFile(otherFile, otherBytes); }
+      assert.equal(await stepAutopilot(bound.run, { ...deps, find: async () => { if (mode === 'find-error') throw new Error('fixture find unavailable'); return ['unrelated-job']; }, stopJob: async id => { stopped.push(id); if (id === jobId) await deps.stopJob(); } }), 'ended');
+      assert.deepEqual(stopped, [jobId], '不能停止find返回的未知/其他任务，find失败也须收尾己方');
+      if (other) assert.equal(other.exitCode === null && other.signalCode === null, true, '其他自有临时Node仍存活，未被停止');
+      if (otherBytes) assert.equal(await readFile(otherFile, 'utf8'), otherBytes);
+    } else assert.equal(await stepAutopilot(bound.run, deps), 'ended');
+    assert.ok(child!.exitCode !== null || child!.signalCode !== null); const done = await readAutopilot(bound.run); assert.equal(done.state, 'needs_owner'); if (mode === 'revoked-running') assert.equal(done.limit, undefined); else if (mode !== 'foreign-job' && mode !== 'broken-job') assert.equal(done.limit, 'minutes');
+    assert.deepEqual((await readOfflineQueueEpoch(epoch)).reservations[0].execution, execution);
+    const bytes = await readFile(join(autopilotDir(done.id), 'run.json'), 'utf8'); assert.equal(await stepAutopilot(done.id, deps), 'ended'); assert.equal(await readFile(join(autopilotDir(done.id), 'run.json'), 'utf8'), bytes);
+    assert.equal(starts, 1); assert.equal((await c.jobs()).length, mode === 'foreign-job' || mode === 'wrong-token' ? 2 : 1);
+  }
+});
+
+for (const mode of ['done', 'failed', 'blocked'] as const) test(`离线周期终态：${mode}`, async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  await mkdir(join(c.repo, 'src/core'), { recursive: true }); await writeFile(join(c.repo, 'src/core/anchor-one.ts'), '// fixture anchor\n');
+  await c.git(['add', '.']); await c.git(['commit', '-m', 'offline execution fixture only']);
+  const { randomUUID } = await import('node:crypto'), { spawn } = await import('node:child_process');
+  const { createOfflineQueueEpoch, reserveOfflineQueue, bindOfflineQueueRun, readOfflineQueueEpoch, finalizeOfflineQueueRun } = await import('../src/core/offline-queue.ts');
+  const { readAutopilot, autopilotDir } = await import('../src/core/autopilot.ts');
+  const { stepAutopilot } = await import('../src/core/autopilot-engine.ts');
+  const { assertAutopilotWorktree } = await import('../src/core/autopilot-worktree.ts');
+  const { selection } = await import('../src/core/workers.ts');
+  const { until } = await import('./helpers.ts');
+  const draft = { mode: 'offline_fixture' as const, project: 'demo', now: '2026-10-31T05:00:00Z',
+    grant: { projects: ['demo'], concurrency: 2, attempts: 2, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: '2026-11-01T05:00:00Z', stopOnError: true as const },
+    used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  const epoch = await createOfflineQueueEpoch(draft), request = randomUUID();
+  await reserveOfflineQueue({ mode: 'offline_fixture', epoch, request, taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: 30, now: '2026-10-31T05:01:00Z' });
+  const bound = await bindOfflineQueueRun({ mode: 'offline_fixture', epoch, request, writer: 'codex:high', reviewer: 'codex-luna:high', now: '2026-10-31T05:02:00Z' });
+  let now = Date.parse('2026-10-31T05:03:00Z'), starts = 0; const jobId = 'fixture-queue-execution', file = join(c.home, 'jobs', jobId, 'job.json'), observed = join(c.temp, 'observed-queue-text');
+  let child: ReturnType<typeof spawn> | undefined;
+  const kill = async () => { if (child && child.exitCode === null && child.signalCode === null) { const ended = new Promise<void>(r => child!.once('exit', () => r())); child.kill(); await ended; } };
+  t.after(kill);
+  const deps = { offlineQueueExecution: true as const, now: () => now,
+    find: async (_r: unknown, a: { token: string }) => { try { return JSON.parse(await readFile(file, 'utf8')).autopilot.token === a.token ? [jobId] : null; } catch { return null; } },
+    stopJob: async () => { await kill(); const j = JSON.parse(await readFile(file, 'utf8')); await writeFile(file, JSON.stringify({ ...j, state: 'stopped', ended: new Date(now).toISOString() })); },
+    start: async (intent: { run: string; token: string; who: string[]; prompt?: string }, signal?: AbortSignal) => {
+      starts++; assert.equal(intent.prompt, cap);
+      const run = await readAutopilot(intent.run), tree = await assertAutopilotWorktree(run, 'writer');
+      child = spawn(process.execPath, ['--input-type=module', '-e', `import{readFileSync,writeFileSync}from'node:fs';writeFileSync(${JSON.stringify(observed)},readFileSync(0,'utf8'));writeFileSync(${JSON.stringify(mode === 'blocked' ? 'docs/TASK_LIST.md' : 'src/a.ts')},'offline terminal change');process.exit(${mode === 'failed' ? 17 : 0})`], { cwd: tree.worktree, stdio: ['pipe', 'ignore', 'ignore'] });
+      signal?.addEventListener('abort', () => { child?.kill(); }, { once: true }); child.stdin!.end(intent.prompt);
+      await until(() => readFile(observed, 'utf8').catch(() => ''), x => x === cap);
+      await new Promise<void>(resolve => { if (child!.exitCode !== null || child!.signalCode !== null) resolve(); else child!.once('exit', () => resolve()); });
+      await mkdir(dirname(file)); await writeFile(file, JSON.stringify({ id: jobId, project: run.project, repo: run.repo, ...selection(intent.who[0]),
+        worktree: tree.worktree, state: mode === 'failed' ? 'failed' : 'done', exit: child.exitCode, ended: new Date(now).toISOString(), usage: { read: 11, cached: 2, out: 3 }, created: new Date(now).toISOString(), pid: child.pid, autopilotRole: 'writer', autopilot: { run: run.id, token: intent.token } }));
+      await writeFile(join(dirname(file), 'report.md'), 'offline terminal report');
+      return { jobs: [jobId] };
+    } };
+  assert.equal(await stepAutopilot(bound.run, deps), 'ended');
+  const run = await readAutopilot(bound.run), job = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(run.state, 'needs_owner'); assert.equal(job.state, mode === 'failed' ? 'failed' : 'done');
+  assert.equal(job.exit, mode === 'failed' ? 17 : 0);
+  assert.equal(await readFile(join(dirname(file), 'report.md'), 'utf8'), 'offline terminal report');
+  assert.deepEqual(run.attempts[0].jobs, [jobId]); assert.deepEqual(run.attempts[0].usage, { read: 11, cached: 2, out: 3 });
+  assert.deepEqual(run.usage, run.attempts[0].usage);
+  assert.equal(run.attempts[0].outcome, mode === 'blocked' ? 'blocked' : mode);
+  assert.equal(typeof run.attempts[0].patch, mode === 'blocked' ? 'undefined' : 'string');
+  const audited = await readOfflineQueueEpoch(epoch), receipt = audited.reservations[0];
+  assert.equal(receipt.terminal?.halted, true); assert.equal(receipt.terminal?.outcome, run.attempts[0].outcome);
+  assert.equal(receipt.terminal?.ownerEvent, run.ownerEvent); assert.equal(receipt.terminal?.token, run.attempts[0].token);
+  assert.equal(receipt.seconds, 30); assert.equal(audited.reservations.length, 1);
+  const epochFile = join(c.home, 'offline-queue-epochs', epoch.id + '.json');
+  const auditedBytes = await readFile(epochFile, 'utf8');
+  assert.equal((await finalizeOfflineQueueRun({ mode: 'offline_fixture', run: run.id })).kind, 'replay');
+  assert.equal(await readFile(epochFile, 'utf8'), auditedBytes);
+  // 模拟run已落盘、周期审计尚未落盘的中断，不改预算/运行绑定。
+  const { createHash } = await import('node:crypto');
+  const { checksum: _sum, ...pending } = structuredClone(audited); delete pending.reservations[0].terminal;
+  await writeFile(epochFile, JSON.stringify({ ...pending, checksum: createHash('sha256').update(JSON.stringify(pending)).digest('hex') }));
+  const pendingBytes = await readFile(epochFile, 'utf8'), originalJob = await readFile(file, 'utf8');
+  const negatives = [
+    JSON.stringify({ ...job, state: 'running' }),
+    JSON.stringify({ ...job, autopilot: { ...job.autopilot, token: randomUUID() } }),
+    JSON.stringify({ ...job, worktree: c.repo }),
+    JSON.stringify({ ...job, network: true }),
+    JSON.stringify({ ...job, usage: { read: 99, cached: 0, out: 0 } }),
+    '{broken',
+  ];
+  for (const bad of negatives) {
+    await writeFile(file, bad);
+    await assert.rejects(finalizeOfflineQueueRun({ mode: 'offline_fixture', run: run.id }));
+    assert.equal(await readFile(epochFile, 'utf8'), pendingBytes);
+  }
+  await writeFile(file, originalJob);
+  const runFile = join(autopilotDir(run.id), 'run.json'), runBytes = await readFile(runFile, 'utf8');
+  const withoutUsage = structuredClone(run); delete withoutUsage.attempts[0].usage;
+  await writeFile(runFile, JSON.stringify(withoutUsage));
+  await assert.rejects(finalizeOfflineQueueRun({ mode: 'offline_fixture', run: run.id }));
+  assert.equal(await readFile(epochFile, 'utf8'), pendingBytes); await writeFile(runFile, runBytes);
+  // 默认读取不补账；两次冷推进只补同一终态，绝不调用start/find/stop。
+  await stepAutopilot(run.id); assert.equal(await readFile(epochFile, 'utf8'), pendingBytes);
+  const code = `import{stepAutopilot}from ${JSON.stringify(new URL('../src/core/autopilot-engine.ts', import.meta.url).href)};const fail=async()=>{throw new Error('unexpected execution')};process.stdout.write(await stepAutopilot(${JSON.stringify(run.id)},{offlineQueueExecution:true,start:fail,find:fail,stopJob:fail}));`;
+  const cold = await Promise.all([exec(process.execPath, ['--input-type=module', '-e', code], c.repo), exec(process.execPath, ['--input-type=module', '-e', code], c.repo)]);
+  assert.ok(cold.every(x => x.code === 0 && x.stdout.trim() === 'ended'));
+  const completedBytes = await readFile(epochFile, 'utf8');
+  assert.equal((await readOfflineQueueEpoch(epoch)).reservations[0].terminal?.evidence, receipt.terminal!.evidence);
+  await stepAutopilot(run.id, deps); assert.equal(await readFile(epochFile, 'utf8'), completedBytes);
+  await assert.rejects(reserveOfflineQueue({ mode: 'offline_fixture', epoch, request: randomUUID(), taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: 1, now: '2026-10-31T05:04:00Z' }), /未终结|停派/);
+  // 审计后证据改变不能覆盖原终态。
+  await writeFile(file, JSON.stringify({ ...job, usage: { read: 99, cached: 0, out: 0 } }));
+  await assert.rejects(finalizeOfflineQueueRun({ mode: 'offline_fixture', run: run.id }));
+  assert.equal(await readFile(epochFile, 'utf8'), completedBytes); await writeFile(file, originalJob);
+  const bytes = await readFile(join(autopilotDir(run.id), 'run.json'), 'utf8'); await stepAutopilot(run.id, deps);
+  assert.equal(await readFile(join(autopilotDir(run.id), 'run.json'), 'utf8'), bytes); assert.equal(starts, 1);
+});
+
+for (const kind of ['async', 'direct'] as const) test(`离线周期取消：${kind} start已落job后等待合作AbortSignal拒绝仍须预算收尾`, async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  await mkdir(join(c.repo, 'src/core'), { recursive: true }); await writeFile(join(c.repo, 'src/core/anchor-one.ts'), '// fixture anchor\n');
+  await c.git(['add', '.']); await c.git(['commit', '-m', 'offline execution fixture only']);
+  const { randomUUID } = await import('node:crypto'), { spawn } = await import('node:child_process');
+  const { createOfflineQueueEpoch, reserveOfflineQueue, bindOfflineQueueRun, readOfflineQueueEpoch } = await import('../src/core/offline-queue.ts');
+  const { readAutopilot, autopilotDir } = await import('../src/core/autopilot.ts');
+  const { stepAutopilot } = await import('../src/core/autopilot-engine.ts');
+  const { assertAutopilotWorktree } = await import('../src/core/autopilot-worktree.ts');
+  const { selection } = await import('../src/core/workers.ts');
+  const { until } = await import('./helpers.ts');
+  const draft = { mode: 'offline_fixture' as const, project: 'demo', now: '2026-10-31T05:00:00Z',
+    grant: { projects: ['demo'], concurrency: 2, attempts: 1, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: '2026-11-01T05:00:00Z', stopOnError: true as const },
+    used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  const epoch = await createOfflineQueueEpoch(draft), request = randomUUID();
+  await reserveOfflineQueue({ mode: 'offline_fixture', epoch, request, taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: 1, now: '2026-10-31T05:01:00Z' });
+  const bound = await bindOfflineQueueRun({ mode: 'offline_fixture', epoch, request, writer: 'codex:high', reviewer: 'codex-luna:high', now: '2026-10-31T05:02:00Z' });
+  let now = Date.parse('2026-10-31T05:03:00Z'), starts = 0; const jobId = 'fixture-queue-execution', file = join(c.home, 'jobs', jobId, 'job.json'), observed = join(c.temp, 'observed-queue-text');
+  let child: ReturnType<typeof spawn> | undefined;
+  const kill = async () => { if (child && child.exitCode === null && child.signalCode === null) { const ended = new Promise<void>(r => child!.once('exit', () => r())); child.kill(); await ended; } };
+  t.after(kill);
+  const deps = { offlineQueueExecution: true as const, now: () => now,
+    find: async (_r: unknown, a: { token: string }) => { try { return JSON.parse(await readFile(file, 'utf8')).autopilot.token === a.token ? [jobId] : null; } catch { return null; } },
+    stopJob: async () => { await kill(); const j = JSON.parse(await readFile(file, 'utf8')); await writeFile(file, JSON.stringify({ ...j, state: 'stopped', ended: new Date(now).toISOString() })); },
+    start: async (intent: { run: string; token: string; who: string[]; prompt?: string }, signal?: AbortSignal) => {
+      starts++; assert.equal(intent.prompt, cap);
+      const run = await readAutopilot(intent.run), tree = await assertAutopilotWorktree(run, 'writer');
+      child = spawn(process.execPath, ['--input-type=module', '-e', `import{readFileSync,writeFileSync}from'node:fs';writeFileSync(${JSON.stringify(observed)},readFileSync(0,'utf8'));setInterval(()=>{},1000)`], { cwd: tree.worktree, stdio: ['pipe', 'ignore', 'ignore'] });
+      signal?.addEventListener('abort', () => { child?.kill(); }, { once: true }); child.stdin!.end(intent.prompt);
+      await until(() => readFile(observed, 'utf8').catch(() => ''), x => x === cap);
+      await mkdir(dirname(file)); await writeFile(file, JSON.stringify({ id: jobId, project: run.project, repo: run.repo, ...selection(intent.who[0]),
+        worktree: tree.worktree, usage: { read: 4, cached: 1, out: 2 }, state: 'running', created: new Date(now).toISOString(), pid: child.pid, autopilotRole: 'writer', autopilot: { run: run.id, token: intent.token } }));
+      await writeFile(join(dirname(file), 'report.md'), 'cancelled cooperative fixture');
+      return await new Promise<{ jobs: string[] }>((_resolve, reject) => {
+        signal!.addEventListener('abort', () => { now += 2000; reject(new Error('fixture cancellation rejected start')); }, { once: true });
+      });
+    } };
+  const start = deps.start;
+  const direct = (intent: Parameters<typeof start>[0], signal?: AbortSignal) => {
+    const pending = new Promise<{ jobs: string[] }>((_resolve, reject) => signal!.addEventListener('abort', () => reject(new Error('direct cooperative cancellation')), { once: true }));
+    void start(intent, signal).catch(() => {}); return pending;
+  };
+  assert.equal(await stepAutopilot(bound.run, kind === 'direct' ? { ...deps, start: direct } : deps), 'ended');
+  assert.ok(child!.exitCode !== null || child!.signalCode !== null);
+  const run = await readAutopilot(bound.run); assert.equal(run.state, 'needs_owner'); assert.equal(run.limit, 'minutes');
+  assert.deepEqual(run.attempts[0].jobs, [jobId]); assert.deepEqual(run.attempts[0].usage, { read: 4, cached: 1, out: 2 });
+  assert.equal(await readFile(join(dirname(file), 'report.md'), 'utf8'), 'cancelled cooperative fixture');
+  const bytes = await readFile(join(autopilotDir(run.id), 'run.json'), 'utf8'); await stepAutopilot(run.id, deps);
+  assert.equal(await readFile(join(autopilotDir(run.id), 'run.json'), 'utf8'), bytes); assert.equal(starts, 1);
+});
+
+test('离线周期撤销：锁内冷并发唯一撤销、范围不变及撤销前未预留拒绝', async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  const { randomUUID } = await import('node:crypto');
+  const { createOfflineQueueEpoch, readOfflineQueueEpoch, reserveOfflineQueue, revokeOfflineQueueEpoch } = await import('../src/core/offline-queue.ts');
+  const draft = { mode: 'offline_fixture' as const, project: 'demo', now: '2026-10-31T04:30:00Z',
+    grant: { projects: ['demo'], concurrency: 2, attempts: 2, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: '2026-11-01T04:30:00Z', stopOnError: true as const },
+    used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  const epoch = await createOfflineQueueEpoch(draft), before = await readOfflineQueueEpoch(epoch);
+  await assert.rejects(revokeOfflineQueueEpoch({ mode: 'offline_fixture', epoch: { ...epoch, fingerprint: 'a'.repeat(64) }, now: draft.now }), /来源/);
+  await assert.rejects(revokeOfflineQueueEpoch({ mode: 'offline_fixture', epoch, now: '2026-10-31T04:29:00Z' }), /时钟/);
+  const q = { mode: 'offline_fixture' as const, epoch, now: '2026-10-31T04:31:00Z' };
+  const code = `import{revokeOfflineQueueEpoch}from ${JSON.stringify(new URL('../src/core/offline-queue.ts', import.meta.url).href)};process.stdout.write(JSON.stringify(await revokeOfflineQueueEpoch(${JSON.stringify(q)})));`;
+  const cold = await Promise.all([1, 2].map(() => exec(process.execPath, ['--input-type=module', '-e', code], c.repo, c.env)));
+  cold.forEach(x => assert.equal(x.code, 0, x.stderr));
+  assert.deepEqual(cold.map(x => JSON.parse(x.stdout).kind).sort(), ['replay', 'revoked']);
+  const stored = await readOfflineQueueEpoch(epoch); assert.deepEqual(stored.input, before.input); assert.equal(stored.fingerprint, before.fingerprint);
+  assert.deepEqual(stored.reservations, []); assert.equal(stored.revokedAt, q.now);
+  const file = join(c.home, 'offline-queue-epochs', epoch.id + '.json'), bytes = await readFile(file, 'utf8');
+  assert.equal((await revokeOfflineQueueEpoch({ ...q, now: '2026-10-31T04:32:00Z' })).kind, 'replay');
+  await assert.rejects(reserveOfflineQueue({ mode: 'offline_fixture', epoch, request: randomUUID(), taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: 1, now: '2026-10-31T04:32:00Z' }), /撤销/);
+  assert.equal(await readFile(file, 'utf8'), bytes); assert.deepEqual(await c.jobs(), []);
+});
+
+for (const mode of ['overlap', 'source', 'limit', 'invalid-limit', 'disjoint'] as const) test(`离线队列写集：${mode}实际报告取证且始终串行`, async t => {
+  const ids = Array.from({ length: mode === 'limit' || mode === 'invalid-limit' ? 23 : 8 }, (_, i) => `TASK-${String(i + 1).padStart(3, '0')}`);
+  const writes = ['src/Foo.ts', 'src/foo.ts', 'src', 'other/a.ts', 'unicode/e\u0301.ts', 'unicode/é.ts', 'src/**', 'last/a.ts'];
+  const files: Record<string, string> = {};
+  files['docs/TASK_LIST.md'] = contractList(ids.map((id, i) => contractRow(id, '写集夹具', mode !== 'limit' && mode !== 'invalid-limit' && i === 7 ? 'DRAFT' : 'READY', 'none', '01')));
+  for (const [i, id] of ids.entries()) {
+    const status = mode !== 'limit' && mode !== 'invalid-limit' && i === 7 ? 'DRAFT' : 'READY';
+    files[`docs/tasks/${id}.md`] = fullContractSpec(id).replace('- status: `READY`', `- status: \`${status}\``);
+    files[`docs/execution/${id}/attempt-01.md`] = legalCapsule(id).replace('## 修改白名单\n\n见长期规划。', `## 修改白名单\n\n- \`${mode === 'limit' ? 'src/shared.ts' : mode === 'invalid-limit' ? 'src/**' : mode === 'disjoint' ? `independent/file-${i}.ts` : writes[i]}\`\n- max_modified_files: \`1\``);
+  }
+  const c = await repoWith(t, files), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  const offlineQueue = { mode: 'offline_fixture' as const, project: 'demo', now: '2026-11-02T07:00:00Z',
+    grant: { projects: ['demo'], concurrency: 8, attempts: 3, minutes: 10, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: '2026-11-03T07:00:00Z', stopOnError: true as const },
+    used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  const plain = await readHandoffReport(c.repo); assert.equal('queuePreview' in plain, false);
+  const read = async () => (await readHandoffReport(c.repo, { offlineQueue })).queuePreview!;
+  const preview = await read(), review = preview.writeSetReview!;
+  assert.equal(preview.executable, false); assert.equal(preview.candidates.length, mode === 'invalid-limit' ? 0 : 1);
+  if (mode !== 'invalid-limit') assert.equal(preview.candidates[0].taskId, ids[0]);
+  assert.equal(review.parallel, false); assert.equal(review.sharedResources, 'unproven');
+  assert.deepEqual((await readHandoffReport(c.repo, { offlineQueue })).dispatchable, plain.dispatchable);
+  for (const contract of review.contracts) {
+    assert.equal(contract.fingerprint, capsuleFingerprint(files[contract.capsule])); assert.equal(contract.attempt, '01');
+  }
+  if (mode === 'limit') {
+    assert.equal(review.contracts.length, 20); assert.equal(review.conflicts.length, 190); assert.equal(review.truncated, true);
+  } else if (mode === 'invalid-limit') {
+    assert.equal(review.contracts.length, 0); assert.equal(review.unprovenTasks.length, 20); assert.equal(review.truncated, true); assert.deepEqual(review.conflicts, []);
+  } else if (mode === 'disjoint') {
+    assert.equal(review.contracts.length, 7); assert.equal(review.truncated, false); assert.deepEqual(review.conflicts, []); assert.deepEqual(review.unprovenTasks, []);
+  } else {
+    assert.equal(review.truncated, false); assert.equal(review.contracts.length, 6);
+    assert.deepEqual(review.unprovenTasks, [ids[6]]); assert.ok(!review.contracts.some(c => c.taskId === ids[7]));
+    assert.deepEqual(review.conflicts, [{ left: ids[0], right: ids[1] }, { left: ids[0], right: ids[2] }, { left: ids[1], right: ids[2] }, { left: ids[4], right: ids[5] }]);
+    if (mode === 'source') {
+      const rel = `docs/execution/${ids[0]}/attempt-01.md`, changed = files[rel].replace('src/Foo.ts', 'unique/new.ts');
+      await writeFile(join(c.repo, rel), changed);
+      const updated = (await read()).writeSetReview!;
+      assert.equal(updated.contracts[0].fingerprint, capsuleFingerprint(changed));
+      assert.ok(!updated.conflicts.some(p => p.left === ids[0] || p.right === ids[0]));
+      await writeFile(join(c.repo, rel), changed.replace('dispatch_state: `READY`', 'dispatch_state: `CLAIMED`'));
+      assert.ok(!(await read()).writeSetReview!.contracts.some(c => c.taskId === ids[0]));
+    }
+  }
+  assert.deepEqual(await c.jobs(), []);
+  for (const [rel, text] of Object.entries(files)) if (!(mode === 'source' && rel === `docs/execution/${ids[0]}/attempt-01.md`)) assert.equal(await readFile(join(c.repo, rel), 'utf8'), text);
+});
+
+for (const mode of ['done', 'budget', 'revoked'] as const) test(`同意绑定离线整链：${mode}专门桥到实际Node与冷审计`, async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  await mkdir(join(c.repo, 'src/core'), { recursive: true }); await writeFile(join(c.repo, 'src/core/anchor-one.ts'), '// fixture anchor\n');
+  await c.git(['add', '.']); await c.git(['commit', '-m', 'consent integration fixture only']);
+  const { queueConsentActions } = await import('../app/main/autopilot-bridge.ts');
+  const { randomUUID } = await import('node:crypto'), { spawn } = await import('node:child_process');
+  const { until } = await import('./helpers.ts');
+  const { createOfflineQueueEpoch, reserveOfflineQueue, bindOfflineQueueRun, readOfflineQueueEpoch } = await import('../src/core/offline-queue.ts');
+  const { readAutopilot, autopilotDir } = await import('../src/core/autopilot.ts');
+  const { stepAutopilot } = await import('../src/core/autopilot-engine.ts');
+  const { assertAutopilotWorktree } = await import('../src/core/autopilot-worktree.ts');
+  const { selection } = await import('../src/core/workers.ts');
+  const bridge = queueConsentActions(async () => {});
+  const grant = { projects: ['demo'], concurrency: 2, attempts: 2, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: new Date(Date.now() + 3600000).toISOString(), stopOnError: true as const };
+  const result = await bridge.record([{ confirmed: true, request: randomUUID(), scope: grant }]), record = result.records[0];
+  assert.equal(result.enabled, false); assert.equal(result.activation, 'blocked');
+  const ref = { id: record.id, fingerprint: record.fingerprint };
+  let now = Date.now() + 1000;
+  const draft = { mode: 'offline_fixture' as const, project: 'demo', now: new Date(now).toISOString(), grant, used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  const request = randomUUID();
+  const repeatCode = `import{createOfflineQueueEpoch}from ${JSON.stringify(new URL('../src/core/offline-queue.ts', import.meta.url).href)};process.stdout.write(JSON.stringify(await createOfflineQueueEpoch(${JSON.stringify(draft)},${JSON.stringify(ref)})));`;
+  const repeated = await Promise.all([1, 2].map(() => exec(process.execPath, ['--input-type=module', '-e', repeatCode], c.repo, c.env)));
+  repeated.forEach(r => assert.equal(r.code, 0, r.stderr));
+  const epoch = JSON.parse(repeated[0].stdout);
+  repeated.forEach(r => assert.deepEqual(JSON.parse(r.stdout), epoch));
+  assert.deepEqual((await readOfflineQueueEpoch(epoch)).consent, ref);
+  await assert.rejects(createOfflineQueueEpoch({ ...draft, now: new Date(now + 1).toISOString() }, ref), /已绑定其他周期/);
+  await reserveOfflineQueue({ mode: 'offline_fixture', epoch, request, taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: mode === 'budget' ? 1 : 30, now: new Date(now).toISOString() });
+  const bound = await bindOfflineQueueRun({ mode: 'offline_fixture', epoch, request, writer: 'codex:high', reviewer: 'codex-luna:high', now: new Date(now).toISOString() });
+  let starts = 0, child: ReturnType<typeof spawn> | undefined;
+  const jobId = 'consent-queue-worker', file = join(c.home, 'jobs', jobId, 'job.json'), observed = join(c.temp, 'consent-worker-text');
+  const kill = async () => { if (child && child.exitCode === null && child.signalCode === null) { const ended = new Promise<void>(r => child!.once('exit', () => r())); child.kill(); await ended; } };
+  t.after(kill);
+  const deps = { offlineQueueExecution: true as const, now: () => now,
+    find: async (_r: unknown, a: { token: string }) => { try { return JSON.parse(await readFile(file, 'utf8')).autopilot.token === a.token ? [jobId] : null; } catch { return null; } },
+    stopJob: async (id: string) => { assert.equal(id, jobId); await kill(); const j = JSON.parse(await readFile(file, 'utf8')); await writeFile(file, JSON.stringify({ ...j, state: 'stopped', ended: new Date(now).toISOString() })); },
+    start: async (intent: { run: string; token: string; who: string[]; prompt?: string }) => {
+      starts++; assert.equal(intent.prompt, cap);
+      const run = await readAutopilot(intent.run), tree = await assertAutopilotWorktree(run, 'writer');
+      child = spawn(process.execPath, ['--input-type=module', '-e', `import{readFileSync,writeFileSync}from'node:fs';writeFileSync(${JSON.stringify(observed)},readFileSync(0,'utf8'));writeFileSync('src/a.ts','consent pipeline change');${mode === 'done' ? 'process.exit(0)' : 'setInterval(()=>{},1000)'}`], { cwd: tree.worktree, stdio: ['pipe', 'ignore', 'ignore'] });
+      child.stdin!.end(intent.prompt); await until(() => readFile(observed, 'utf8').catch(() => ''), s => s === cap);
+      if (mode === 'done') await new Promise<void>(r => { if (child!.exitCode !== null || child!.signalCode !== null) r(); else child!.once('exit', () => r()); });
+      await mkdir(dirname(file)); await writeFile(file, JSON.stringify({ id: jobId, project: run.project, repo: run.repo, ...selection(intent.who[0]), worktree: tree.worktree,
+        state: mode === 'done' ? 'done' : 'running', ...(mode === 'done' ? { ended: new Date(now).toISOString(), exit: 0 } : {}), usage: { read: 7, cached: 2, out: 1 }, created: new Date(now).toISOString(), pid: child.pid,
+        autopilotRole: 'writer', autopilot: { run: run.id, token: intent.token } }));
+      await writeFile(join(dirname(file), 'report.md'), 'consent pipeline report');
+      if (mode === 'budget') throw new Error('fixture: consent worker before run save');
+      return { jobs: [jobId] };
+    } };
+  await assert.rejects(stepAutopilot(bound.run), /离线队列登记不能启动/);
+  if (mode === 'budget') await assert.rejects(stepAutopilot(bound.run, deps), /consent worker before run save/);
+  else assert.equal(await stepAutopilot(bound.run, deps), mode === 'done' ? 'ended' : 'waiting');
+  if (mode !== 'done') {
+    const code = `import{stepAutopilot}from ${JSON.stringify(new URL('../src/core/autopilot-engine.ts', import.meta.url).href)};import{readFile}from'node:fs/promises';process.stdout.write(await stepAutopilot(${JSON.stringify(bound.run)},{offlineQueueExecution:true,now:()=>${now},find:async(r,a)=>JSON.parse(await readFile(${JSON.stringify(file)},'utf8')).autopilot.token===a.token?[${JSON.stringify(jobId)}]:null,start:async()=>{throw new Error('duplicate start')},stopJob:async()=>{throw new Error('unexpected stop')}}));`;
+    const cold = await Promise.all([1, 2].map(() => exec(process.execPath, ['--input-type=module', '-e', code], c.repo, c.env)));
+    cold.forEach(r => { assert.equal(r.code, 0, r.stderr); assert.equal(r.stdout, 'waiting'); });
+    if (mode === 'revoked') await bridge.revoke([record.id]); else now += 2000;
+    assert.equal(await stepAutopilot(bound.run, deps), 'ended');
+  }
+  assert.ok(child!.exitCode !== null || child!.signalCode !== null); assert.equal(starts, 1);
+  const run = await readAutopilot(bound.run), stored = await readOfflineQueueEpoch(epoch);
+  assert.equal(run.state, 'needs_owner'); assert.equal(run.limit, mode === 'budget' ? 'minutes' : undefined);
+  assert.equal(stored.reservations.length, 1); assert.equal(stored.reservations[0].seconds, mode === 'budget' ? 1 : 30);
+  assert.equal(stored.reservations[0].terminal?.halted, true); assert.equal(stored.reservations[0].terminal?.token, run.attempts[0].token);
+  assert.deepEqual(run.attempts[0].usage, { read: 7, cached: 2, out: 1 }); assert.equal(await readFile(join(dirname(file), 'report.md'), 'utf8'), 'consent pipeline report');
+  const runFile = join(autopilotDir(run.id), 'run.json'), bytes = await readFile(runFile, 'utf8'), ledgerFile = join(c.home, 'offline-queue-epochs', epoch.id + '.json'), ledgerBytes = await readFile(ledgerFile, 'utf8');
+  await stepAutopilot(run.id, deps); assert.equal(await readFile(runFile, 'utf8'), bytes); assert.equal(await readFile(ledgerFile, 'utf8'), ledgerBytes);
+  assert.equal((await bridge.read([])).enabled, false); assert.equal((await bridge.read([])).activation, 'blocked');
+});
+
+for (const failure of ['revoked', 'policy', 'expired', 'repo', 'broken'] as const) test(`同意绑定离线整链：${failure}准入失败不创建run且不改预扣`, async t => {
+  const cap = legalCapsule('TASK-001').replace('## 修改白名单\n\n见长期规划。', '## 修改白名单\n\n- `src/a.ts`\n- max_modified_files: `1`');
+  const c = await readyRepo(t, cap), oldHome = process.env.XAGENTS_HOME; process.env.XAGENTS_HOME = c.home;
+  t.after(() => { if (oldHome === undefined) delete process.env.XAGENTS_HOME; else process.env.XAGENTS_HOME = oldHome; });
+  await ensureHome(); await addProject('demo', c.repo, {});
+  const { queueConsentActions } = await import('../app/main/autopilot-bridge.ts');
+  const { randomUUID } = await import('node:crypto');
+  const { readdir } = await import('node:fs/promises');
+  const { listAutopilots } = await import('../src/core/autopilot.ts');
+  const { createOfflineQueueEpoch, reserveOfflineQueue, bindOfflineQueueRun } = await import('../src/core/offline-queue.ts');
+  const { assertOfflineQueueConsent } = await import('../src/core/queue-consent.ts');
+  const bridge = queueConsentActions(async () => {});
+  const grant = { projects: ['demo'], concurrency: 2, attempts: 2, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: new Date(Date.now() + 3600000).toISOString(), stopOnError: true as const };
+  const record = (await bridge.record([{ confirmed: true, request: randomUUID(), scope: grant }])).records[0];
+  const ref = { id: record.id, fingerprint: record.fingerprint }, now = new Date(Date.now() + 1000).toISOString();
+  const draft = { mode: 'offline_fixture' as const, project: 'demo', now, grant, used: { attempts: 0, seconds: 0 }, activeTasks: [] as string[] };
+  await assert.rejects(createOfflineQueueEpoch(draft, { ...ref, fingerprint: '0'.repeat(64) }));
+  await assert.rejects(createOfflineQueueEpoch({ ...draft, grant: { ...grant, attempts: 3 } }, ref));
+  await assert.rejects(createOfflineQueueEpoch({ ...draft, now: grant.expires }, ref));
+  await assert.rejects(createOfflineQueueEpoch(draft, null as never));
+  await assert.rejects(assertOfflineQueueConsent({ mode: 'production', ref, project: 'demo', repo: c.repo, grant, now } as never));
+  assert.deepEqual((await readdir(join(c.home, 'offline-queue-epochs'))).filter(n => n.endsWith('.json')), []);
+  const epoch = await createOfflineQueueEpoch(draft, ref), request = randomUUID();
+  if (failure === 'revoked') {
+    await bridge.revoke([record.id]);
+    await assert.rejects(reserveOfflineQueue({ mode: 'offline_fixture', epoch, request, taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: 10, now }));
+  } else {
+    await reserveOfflineQueue({ mode: 'offline_fixture', epoch, request, taskId: 'TASK-001', fingerprint: capsuleFingerprint(cap), seconds: 10, now });
+    if (failure === 'policy') {
+      const { readSettings } = await import('../src/core/settings.ts');
+      const workers = (await readSettings()).workers;
+      await writeFile(join(c.home, 'config.json'), JSON.stringify({ workers: { ...workers, codex: { ...workers.codex, enabled: false } } }));
+      assert.equal((await readSettings()).workers.codex.enabled, false);
+    }
+    if (failure === 'repo') {
+      const file = join(c.home, 'projects', 'demo.json'), project = JSON.parse(await readFile(file, 'utf8'));
+      await writeFile(file, JSON.stringify({ ...project, repo: c.temp }));
+    }
+    if (failure === 'broken') await writeFile(join(c.home, 'queue-consents.json'), '{broken');
+  }
+  const epochFile = join(c.home, 'offline-queue-epochs', epoch.id + '.json'), bytes = await readFile(epochFile, 'utf8');
+  await assert.rejects(bindOfflineQueueRun({ mode: 'offline_fixture', epoch, request, writer: 'codex:high', reviewer: 'codex-luna:high', now: failure === 'expired' ? grant.expires : now }));
+  assert.equal(await readFile(epochFile, 'utf8'), bytes); assert.equal((await listAutopilots()).runs.length, 0); assert.deepEqual(await c.jobs(), []);
 });

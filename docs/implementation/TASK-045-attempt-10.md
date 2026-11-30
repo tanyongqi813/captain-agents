@@ -1,0 +1,11 @@
+# TASK-045 attempt-10 实施报告
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/autopilot-engine.ts、test/lead-runtime.test.ts
+- completed_scope: 正常correct新启动在starting保存的run锁内读Settings/checkChoice(writer/reviewer)及最新dispatchBudget，拒绝则结构化owner/budget并复用21取消未执行claim，不生成job/伪造结果/退款。已找到原job先认领，不因事后禁用而重启。
+- verification: planning PASS；正常准入6/6 PASS20.265秒；四工程types/diff PASS；无失败/纠偏。写手预先禁用及find期间写手/审查者禁用、分钟/usage到线均start0/job2/次数不回退/claim cancelled/终态字节幂等；原worker启动后禁用，双冷仍认同job/start1，真实worker退出后停止收尾。
+- active_findings: none
+- remaining_gaps: 正常限流/进程错误恢复组合需按新控制器验证；真实适配器、供应商session损坏分类及基准/正式启用仍缺。
+- scope_or_baseline_notes: 默认真实门不变，不读取凭据、不联网模型收费/安装部署/本仓提交push，已有dirty保留。

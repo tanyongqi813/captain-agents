@@ -4,7 +4,7 @@ import { recordRealCheck } from '../core/real.ts';
 import { fileURLToPath } from 'node:url';
 import { ensureHome } from '../core/paths.ts';
 import { hasCode } from '../core/fsx.ts';
-import { addProject, findProject, listProjects, loadProject, setArchived, setProjectLabel } from '../core/project.ts';
+import { addProject, findProject, listProjects, loadProject, setArchived, setProjectLabel, setProjectCorrectionPublication } from '../core/project.ts';
 import { parseBudget } from '../core/budget.ts';
 import { checkProject } from '../core/project-check.ts';
 import { formatCheck } from './check.ts';
@@ -49,6 +49,7 @@ const help = () => `派活工作台：登记、派发和收集本机助手的任
   xagents guide
     打印指挥手册全文，末尾附这台机器现在的情况（选手设置、额度、各家档案、手头的活）。来指挥的 AI 第一步先运行它
   xagents project add <名字> <仓库路径> [--label 显示名] [--worktree-root 相对路径] [--setup 命令] [--verify 命令] [--deny-read 路径] [--rules 文件] [--budget 停滞,宽限,总上限]
+  xagents project correction-publication <名字> <on|off>  # 授权或撤销自动发布修正
     # --budget 是每件活的执行预算（分钟）：停滞多久无动静先预警、预警后宽限多久、单次总时限硬上限；缺省 20,5,120
   xagents project label <名字> <显示名>   # 只改应用里显示的项目名
   xagents project archive|unarchive <名字>   # 归档后看板已完成列和历史页“全部”不显示，记录和打分都留着；归档的项目不能派活
@@ -81,8 +82,9 @@ const help = () => `派活工作台：登记、派发和收集本机助手的任
   xagents team say <队号> "…"   # 负责人在频道里说一句，下一轮带给双方
   xagents team round <队号> [--note "…"]   # 停下的小队再走一轮
   xagents team stop <队号>   # 收场：停下在跑的那位和后台进程
-  xagents autopilot start <任务号> --project 名字 --who 选手:强度[:fast] [--who …] [--policy short|standard|long] [--ro] [--reviewer 审查者:强度] [--lead-review]
+  xagents autopilot start <任务号> --project 名字 --who 选手:强度[:fast] [--who …] [--policy short|standard|long] [--ro] [--reviewer 审查者:强度] [--lead-review] [--fallback-writer 选手:强度[:fast] …]
     --lead-review 显式使用新负责人协议（负责人须为 Codex）；增量胶囊未提交到起点时保存后暂停，不自动提交或绕过起点检查
+    --fallback-writer 显式给出有序候选（最多5位）；仅负责人流程、关网且原写手明确退出/无改动时允许切换
     无人看守：从项目规划里挑一项真正可执行的 READY 任务，平台自己盯着往下走。
     这一版只搭骨架：只派活、记账、按预算停，不自动细拆、不审查、不验收，走完一步就交给主人
   xagents autopilot status [编号]   # 不写编号列全部
@@ -333,7 +335,14 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
       if (rest[0] === 'label') {
         arity(rest, 3); console.log(`已把 ${rest[1]} 的显示名改成：${await setProjectLabel(rest[1], rest[2])}`); return 0;
       }
-      if (rest[0] !== 'add') throw new Error('项目命令只支持 add、list、check、label、archive 和 unarchive，请运行 xagents --help。');
+      if (rest[0] === 'correction-publication') {
+        arity(rest, 3);
+        if (rest[2] !== 'on' && rest[2] !== 'off') throw new Error('请指定 on 或 off。');
+        await setProjectCorrectionPublication(rest[1], rest[2] === 'on');
+        console.log(rest[2] === 'on' ? '已授权此项目自动发布修正。' : '已撤销此项目的自动发布修正授权。');
+        return 0;
+      }
+      if (rest[0] !== 'add') throw new Error('项目命令不认识，请运行 xagents --help。');
       const p = parse(rest.slice(1), ['label', 'worktree-root', 'setup', 'verify', 'deny-read', 'rules', 'budget'], [], ['setup', 'verify', 'deny-read']);
       arity(p.positional, 2);
       const budget = p.one('budget');
@@ -404,11 +413,11 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
       if (rest.length === 1 && rest[0] === '--help') { console.log(help()); return 0; }
       if (!rest.length) throw new Error('autopilot 命令只支持 start、status、list、resume 和 stop，请运行 xagents --help。');
       if (rest[0] === 'start') {
-        const p = parse(rest.slice(1), ['project', 'who', 'policy', 'reviewer'], ['ro', 'lead-review'], ['who']);
+        const p = parse(rest.slice(1), ['project', 'who', 'policy', 'reviewer', 'fallback-writer'], ['ro', 'lead-review'], ['who', 'fallback-writer']);
         arity(p.positional, 1);
         if (!p.one('project')) throw new Error('请用 --project 指定已登记的项目。');
         if (!p.options.who?.length) throw new Error('请用 --who 指定至少一位选手，写法是 选手:强度[:fast]。');
-        await autopilotStart({ project: p.one('project')!, taskId: p.positional[0], who: p.options.who, policy: p.one('policy'), ro: p.switches.has('ro'), reviewer: p.one('reviewer'), leadReview: p.switches.has('lead-review') });
+        await autopilotStart({ project: p.one('project')!, taskId: p.positional[0], who: p.options.who, policy: p.one('policy'), ro: p.switches.has('ro'), reviewer: p.one('reviewer'), leadReview: p.switches.has('lead-review'), ...(p.options['fallback-writer'] ? {fallbackWriters:p.options['fallback-writer']} : {}) });
         return 0;
       }
       if (rest[0] === 'status') { const p = parse(rest.slice(1)); arity(p.positional, 0, 1); await autopilotStatus(p.positional[0]); return 0; }

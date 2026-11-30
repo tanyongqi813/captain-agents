@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, realpath } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, rename, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -11,6 +11,19 @@ import { alive } from '../src/core/platform.ts';
 
 export const root = resolve(import.meta.dirname, '..');
 export const fixture = join(root, 'test/fixtures/worker.ts');
+
+// 旧集成夹具要测 DeepSeek 高档派活时，显式模拟主人已按当前连接确认过实际模型能力。
+export async function declareDeepseekHigh(home: string) {
+  const file = join(home, 'config.json');
+  const current = JSON.parse(await readFile(file, 'utf8').catch(() => '{}')) as Record<string, unknown>;
+  const temporary = file + '.test-tmp';
+  await writeFile(temporary, JSON.stringify({ ...current, deepseek: {
+    baseUrl: 'https://api.deepseek.com/', wireApi: 'responses', proModel: 'deepseek-v4-pro', flashModel: 'deepseek-flash', offPeakOnly: false,
+    reasoningCapabilities: { baseUrl: 'https://api.deepseek.com/', wireApi: 'responses',
+      models: { 'deepseek-v4-pro': { high: true, source: 'user', updatedAt: '2026-10-29T00:00:00.000Z' } } },
+  } }));
+  await rename(temporary, file);
+}
 
 // 自治集成测试的历史夹具升级为正式派发契约；只作用于测试临时仓库。
 // 保留原目标、验收、状态和依赖，不能在生产代码中为旧项目自动伪造 Capsule。

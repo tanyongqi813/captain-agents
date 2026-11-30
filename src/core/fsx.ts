@@ -1,6 +1,7 @@
 import { open, rename, rm, readFile, mkdir, stat, lstat, chmod, readdir } from 'node:fs/promises';
 import { writeFileSync, mkdirSync, rmSync, readFileSync, statSync, openSync, closeSync } from 'node:fs';
-import { dirname, basename, join } from 'node:path';
+import { dirname, basename, join, resolve } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { alive, processSince } from './platform.ts';
@@ -99,16 +100,25 @@ function reap(lock: string) {
   }
 }
 
+type HeldLock = { file: string; contents: string; active: boolean };
+const heldLocks = new AsyncLocalStorage<readonly HeldLock[]>();
+
+export function matchesHeldLock(file: string, contents: string): boolean {
+  const entry = heldLocks.getStore()?.findLast(lock => lock.file === resolve(file));
+  return !!entry?.active && entry.contents === contents;
+}
+
 export async function withLock<T>(dir: string, fn: () => Promise<T> | T, waitMs = 10_000): Promise<T> {
   await mkdir(dir, { recursive: true });
   const lock = join(dir, '.lock');
   const ownerFile = join(lock, 'owner.json');
   const owner = { pid: process.pid, pidSince: processSince(process.pid), at: new Date().toISOString(), token: randomUUID() };
+  const contents = JSON.stringify(owner);
   const deadline = Date.now() + waitMs;
   while (true) {
     try {
       mkdirSync(lock);
-      try { writeFileSync(ownerFile, JSON.stringify(owner), { flag: 'wx', mode: 0o600 }); }
+      try { writeFileSync(ownerFile, contents, { flag: 'wx', mode: 0o600 }); }
       catch (e) { rmSync(lock, { recursive: true, force: true }); throw e; }
       break;
     } catch (e) {
@@ -125,8 +135,10 @@ export async function withLock<T>(dir: string, fn: () => Promise<T> | T, waitMs 
       await sleep(50);
     }
   }
-  try { return await fn(); }
+  const held = { file: resolve(ownerFile), contents, active: true };
+  try { return await heldLocks.run([...(heldLocks.getStore() ?? []), held], fn); }
   finally {
+    held.active = false;
     // 只释放自己获得的锁。
     const current = await readJson<{ pid?: number; token?: string }>(ownerFile).catch(() => null);
     if (current?.token === owner.token) await rm(lock, { recursive: true, force: true, maxRetries: 10, retryDelay: 20 });

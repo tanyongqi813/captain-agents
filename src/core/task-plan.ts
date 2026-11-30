@@ -1,10 +1,15 @@
+import { validSplitCompletion } from './split-join.ts';
 import { createHash } from 'node:crypto';
 import { open, readdir, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { relativeInside } from './platform.ts';
+import { relativeInside, samePath } from './platform.ts';
 import { hasCode } from './fsx.ts';
 import { findProject } from './project.ts';
 import { safeName } from './paths.ts';
+import { observeQueueRegistry } from './queue-observation.ts';
+import type { QueueObservation } from './queue-observation.ts';
+import { selection } from './workers.ts';
+import { planningSnapshot } from './planning-transaction.ts';
 
 // 任务规划识别：只读发现已登记项目的 docs/TASK_LIST.md 与 docs/tasks/TASK-数字.md。
 // 规划文件一律是不可信纯文本。这里同时认识两套写法，并且只用这一套解析：
@@ -69,6 +74,8 @@ export type HandoffReport = {
   ready: string[];
   dispatchable: string[];
   diagnostics: HandoffDiagnostic[];
+  queuePreview?: OfflineQueuePreview;
+  splitGroups?: { parent: string; children: string[]; state: 'waiting_children' | 'awaiting_review' | 'completed' }[];
 };
 export type TaskPlan = {
   // false = 仓库里没有 docs/TASK_LIST.md，旧项目无行为变化。
@@ -364,6 +371,9 @@ function cyclicTasks(ids: string[], depsOf: (id: string) => string[]): Set<strin
 
 // 只读识别一个已登记项目的任务规划。任何单项目损坏都只反映在这个项目的诊断里，不向外抛。
 export async function readTaskPlan(project: { name: string; repo: string }): Promise<TaskPlan> {
+  return planningSnapshot(await realpath(project.repo), () => readTaskPlanFiles(project));
+}
+async function readTaskPlanFiles(project: { name: string; repo: string }): Promise<TaskPlan> {
   const diagnostics: PlanDiagnostic[] = [];
   const repo = await realpath(project.repo);
   const entry = join(repo, 'docs', 'TASK_LIST.md');
@@ -460,6 +470,13 @@ export async function readTaskPlan(project: { name: string; repo: string }): Pro
       else if (task.status === 'READY' && !dep.accepted.includes(target.status)) task.problems.push(`${task.id}：前置任务 ${dep.id} 当前状态是 ${target.status || '未填写'}，尚未通过（需要 ${dep.accepted.join(' 或 ')}）。`);
     }
   }
+  // 视图与readDispatchCapsule共用关系校验，不能把待共享预算/领取的组显示为可派发。
+  try {
+    const split = splitRelations(await loadHandoffFiles(repo));
+    for (const task of tasks) if (split.blocked.has(task.id)) task.problems.push(`${task.id}：父子任务组尚未获得共享预算、领取或独立汇合资格，不能派发。`);
+  } catch {
+    for (const task of tasks) task.problems.push(`${task.id}：父子任务关系或源版本无效，已禁止派发。`);
+  }
   for (const task of tasks) task.ready = task.known && task.spec !== null && task.status === 'READY' && !task.problems.length;
   for (const task of tasks) for (const problem of task.problems) diagnostics.push({ level: 'error', message: problem });
   return { present: true, project: project.name, tasks, ready: tasks.filter(task => task.ready).map(task => task.id), diagnostics };
@@ -521,6 +538,51 @@ export type HandoffFiles = {
   reviews: { rel: string; text: string }[];
   diagnostics?: HandoffDiagnostic[];
 };
+
+export type SplitRelation = { schema: 1; parent: string; attempt: string; capsule: string; join: 'independent-review';
+  children: { taskId: string; node: string; dependsOn: string[] }[] };
+function splitRelations(files: HandoffFiles) {
+  const groups: NonNullable<HandoffReport['splitGroups']> = [], blocked = new Set<string>(), owners = new Map<string, string>();
+  const relations: SplitRelation[] = [];
+  const specOf = (id: string) => {
+    const found = files.specs.filter(s => s.rel === `docs/tasks/${id}.md`);
+    if (found.length !== 1) throw new Error(); return found[0];
+  };
+  for (const file of files.specs) {
+    const meta = contractMetadata(file.text);
+    if (meta.split_relation === undefined) continue;
+    if (meta.split_relation.length > 32768) throw new Error();
+    const r = JSON.parse(meta.split_relation) as SplitRelation;
+    if (!r || r.schema !== 1 || !/^TASK-\d{1,30}$/.test(r.parent) || file.rel !== `docs/tasks/${r.parent}.md`
+      || r.join !== 'independent-review' || !/^\d{2,4}$/.test(r.attempt) || !/^[a-f0-9]{64}$/.test(r.capsule)
+      || !(meta.current_attempt === r.attempt && ['READY', 'IN_PROGRESS', 'CHANGES_REQUESTED'].includes(meta.status)
+        || ['PASSED','PASSED_WITH_NOTES'].includes(meta.status) && validSplitCompletion(files,r,meta.split_completion,meta.current_attempt))
+      || !Array.isArray(r.children) || !r.children.length || r.children.length > 16) throw new Error();
+    const cap = files.capsules.filter(c => c.rel === `docs/execution/${r.parent}/attempt-${r.attempt}.md`);
+    if (cap.length !== 1 || capsuleFingerprint(cap[0].text) !== r.capsule) throw new Error();
+    const ids = r.children.map(c => c?.taskId), nodes = r.children.map(c => c?.node);
+    if (new Set(ids).size !== ids.length || new Set(nodes).size !== nodes.length) throw new Error();
+    for (const child of r.children) {
+      if (!child || !/^TASK-\d{1,30}$/.test(child.taskId) || child.taskId === r.parent || !/^[a-z][a-z0-9-]{0,31}$/.test(child.node)
+        || !Array.isArray(child.dependsOn) || new Set(child.dependsOn).size !== child.dependsOn.length
+        || child.dependsOn.some(id => !ids.includes(id) || id === child.taskId) || owners.has(child.taskId)) throw new Error();
+      const childMeta = contractMetadata(specOf(child.taskId).text), deps = parseDependencies(childMeta.dependencies ?? null);
+      if (childMeta.parent_task !== r.parent || childMeta.parent_capsule !== r.capsule
+        || child.dependsOn.some(id => !deps.some(d => d.id === id && d.accepted.includes('PASSED')))
+        || deps.some(d => ids.includes(d.id) && !child.dependsOn.includes(d.id))) throw new Error();
+      owners.set(child.taskId, r.parent); blocked.add(child.taskId);
+    }
+    if (cyclicTasks(ids, id => r.children.find(c => c.taskId === id)!.dependsOn).size) throw new Error();
+    blocked.add(r.parent); relations.push(r);
+    groups.push({ parent: r.parent, children: ids, state: ['PASSED','PASSED_WITH_NOTES'].includes(meta.status) ? 'completed' : ids.every(id => ['PASSED', 'PASSED_WITH_NOTES'].includes(contractMetadata(specOf(id).text).status)) ? 'awaiting_review' : 'waiting_children' });
+  }
+  for (const file of files.specs) {
+    const m = contractMetadata(file.text), id = /^docs\/tasks\/(TASK-\d+)\.md$/.exec(file.rel)?.[1];
+    if ((m.parent_task !== undefined || m.parent_capsule !== undefined) && (!id || owners.get(id) !== m.parent_task)) throw new Error();
+  }
+  if (cyclicTasks(relations.map(r => r.parent), id => relations.find(r => r.parent === id)!.children.map(c => c.taskId)).size) throw new Error();
+  return { groups, blocked };
+}
 
 // 把已经读进来的文本收成一份机器结果。doctor、migrate、verify 都走这里，不再各写一套字段规则。
 export function assembleHandoff(files: HandoffFiles): HandoffReport {
@@ -660,6 +722,8 @@ export function assembleHandoff(files: HandoffFiles): HandoffReport {
       }
     }
   }
+  let split: ReturnType<typeof splitRelations> = { groups: [], blocked: new Set() };
+  try { split = splitRelations(files); } catch { diagnostics.push(handoffDiagnostic('SPLIT_RELATION_INVALID', '父子任务关系、源版本或依赖无效，已禁止派发。')); }
   const errorTasks = new Set(diagnostics.filter(item => item.severity === 'error').map(item => item.taskId));
   const ordered = [...tasks.values()].sort((a, b) => byTask(a.id, b.id));
   diagnostics.sort((a, b) => `${a.taskId ?? ''}\0${a.code}\0${a.path ?? ''}`.localeCompare(`${b.taskId ?? ''}\0${b.code}\0${b.path ?? ''}`, 'zh-CN'));
@@ -667,8 +731,9 @@ export function assembleHandoff(files: HandoffFiles): HandoffReport {
     contractVersion: 1,
     tasks: ordered,
     ready: ordered.filter(task => task.status === 'READY').map(task => task.id),
-    dispatchable: errorTasks.has(null) ? [] : dispatchable.filter(id => !errorTasks.has(id)).sort(byTask),
+    dispatchable: errorTasks.has(null) ? [] : dispatchable.filter(id => !errorTasks.has(id) && !split.blocked.has(id)).sort(byTask),
     diagnostics,
+    ...(split.groups.length ? { splitGroups: split.groups } : {}),
   };
 }
 
@@ -709,6 +774,9 @@ async function attemptFiles(repo: string, kind: 'execution' | 'reviews', diagnos
 
 // 从仓库读出规划文件并给出契约 1 的机器结果。不写文件。
 export async function loadHandoffFiles(repoInput: string): Promise<HandoffFiles & { diagnostics: HandoffDiagnostic[] }> {
+  return planningSnapshot(await realpath(repoInput), () => loadPlanningFiles(repoInput));
+}
+async function loadPlanningFiles(repoInput: string): Promise<HandoffFiles & { diagnostics: HandoffDiagnostic[] }> {
   const repo = await realpath(repoInput);
   const diagnostics: HandoffDiagnostic[] = [];
   const list = await readInside(repo, 'docs/TASK_LIST.md', MAX_LIST_BYTES);
@@ -738,9 +806,101 @@ export async function loadHandoffFiles(repoInput: string): Promise<HandoffFiles 
   }
   return { listText, specs, capsules: await attemptFiles(repo, 'execution', diagnostics), reviews: await attemptFiles(repo, 'reviews', diagnostics), diagnostics };
 }
-export async function readHandoffReport(repo: string): Promise<HandoffReport> {
-  const files = await loadHandoffFiles(repo);
-  return assembleHandoff(files);
+// 只读草案输入，不是应用授权；该投影永远不能作为启动许可。
+export type OfflineQueueInput = {
+  mode: 'offline_fixture'; project: string; now: string;
+  grant: { projects: string[]; concurrency: number; attempts: number; minutes: number;
+    writers: string[]; reviewers: string[]; expires: string; stopOnError: true } | null;
+  used: { attempts: number; seconds: number }; activeTasks: string[];
+};
+type OfflineQueueCandidate = { taskId: string; attempt: string; capsule: string; fingerprint: string; files: string[] };
+export type OfflineQueuePreview = { executable: false; reason: 'closed' | 'invalid' | 'scope' | 'budget' | 'busy' | 'empty' | 'candidate' | 'observation';
+  observation?: QueueObservation;
+  candidates: OfflineQueueCandidate[];
+  writeSetReview?: { parallel: false; sharedResources: 'unproven'; truncated: boolean;
+    contracts: OfflineQueueCandidate[]; unprovenTasks: string[]; conflicts: { left: string; right: string }[] } };
+function offlineQueuePreview(files: HandoffFiles, report: HandoffReport, input: OfflineQueueInput): OfflineQueuePreview {
+  const empty = (reason: OfflineQueuePreview['reason']): OfflineQueuePreview => ({ executable: false, reason, candidates: [] });
+  const g = input?.grant;
+  if (!g) return empty('closed');
+  const keys = (v: unknown, expected: string[]) => !!v && typeof v === 'object' && !Array.isArray(v)
+    && Object.keys(v).length === expected.length && Object.keys(v).every(k => expected.includes(k));
+  const count = (v: unknown, max: number) => Number.isInteger(v) && Number(v) > 0 && Number(v) <= max;
+  const names = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.length <= 20
+    && v.every(x => typeof x === 'string' && /^[\p{L}\p{N}_-]{1,80}$/u.test(x)) && new Set(v).size === v.length;
+  if (!keys(input, ['mode', 'project', 'now', 'grant', 'used', 'activeTasks']) || input.mode !== 'offline_fixture'
+    || !keys(g, ['projects', 'concurrency', 'attempts', 'minutes', 'writers', 'reviewers', 'expires', 'stopOnError'])
+    || !names(g.projects) || !names([input.project]) || !count(g.concurrency, 8) || !count(g.attempts, 100) || !count(g.minutes, 1440)
+    || g.stopOnError !== true || typeof input.now !== 'string' || typeof g.expires !== 'string'
+    || !Number.isFinite(Date.parse(input.now)) || !Number.isFinite(Date.parse(g.expires))
+    || !keys(input.used, ['attempts', 'seconds']) || !Number.isInteger(input.used.attempts) || input.used.attempts < 0
+    || !Number.isFinite(input.used.seconds) || input.used.seconds < 0
+    || !Array.isArray(input.activeTasks) || input.activeTasks.length > 500
+    || input.activeTasks.some(x => typeof x !== 'string' || !/^TASK-\d{1,6}$/.test(x)) || new Set(input.activeTasks).size !== input.activeTasks.length) return empty('invalid');
+  try {
+    for (const group of [g.writers, g.reviewers]) {
+      if (!Array.isArray(group) || !group.length || group.length > 6 || new Set(group).size !== group.length) return empty('invalid');
+      group.forEach(w => { if (typeof w !== 'string' || w.length > 100) throw new Error(); selection(w); });
+    }
+    if (g.writers.some(w => g.reviewers.some(r => selection(w).who === selection(r).who))) return empty('invalid');
+  } catch { return empty('invalid'); }
+  if (!g.projects.includes(input.project) || Date.parse(g.expires) <= Date.parse(input.now)) return empty('scope');
+  if (input.used.attempts >= g.attempts || input.used.seconds >= g.minutes * 60) return empty('budget');
+  // 首批保守串行。输入并发上界不等于已验证并行资格，不推断生成输出或共享资源互不干扰。
+  if (input.activeTasks.length) return empty('busy');
+  const contracts: OfflineQueueCandidate[] = [], unprovenTasks: string[] = [];
+  let selected: OfflineQueueCandidate | undefined, truncated = false;
+  const unproven = (id: string) => { if (unprovenTasks.length < 20) unprovenTasks.push(id); else truncated = true; };
+  for (const id of report.dispatchable) {
+    const task = report.tasks.find(t => t.id === id)!;
+    const rel = `docs/execution/${id}/attempt-${task.currentAttempt}.md`, cap = files.capsules.find(c => c.rel === rel);
+    if (!cap) { unproven(id); continue; }
+    const lines = section(cap.text, '修改白名单').map(line => line.trim()).filter(Boolean);
+    const paths: string[] = []; let max: number | undefined; let bad = false;
+    for (const line of lines) {
+      const limit = /^- max_modified_files: `([1-9]\d*)`$/.exec(line);
+      const file = /^- `([^`]+)`$/.exec(line);
+      if (limit && max === undefined) max = Number(limit[1]);
+      else if (file) paths.push(file[1]);
+      else bad = true;
+    }
+    if (bad || !paths.length || max === undefined || max > 20 || paths.length > max
+      || paths.some(p => p.length > 240 || /[\\:*?\[\]{}\x00-\x20\x7f]/.test(p) || p.startsWith('/') || p.split('/').some(x => !x || x === '.' || x === '..'))
+      || new Set(paths.map(p => p.toLowerCase())).size !== paths.length) { unproven(id); continue; }
+    const candidate = { taskId: id, attempt: task.currentAttempt, capsule: rel, fingerprint: capsuleFingerprint(cap.text), files: paths };
+    selected ??= candidate;
+    if (contracts.length < 20) contracts.push(candidate); else truncated = true;
+  }
+  // 只证明文本写集的相交，不把不相交当成共享生成目录/工具资源或符号链接已隔离。
+  const key = (p: string) => p.normalize('NFC').toLowerCase();
+  const conflicts: { left: string; right: string }[] = [];
+  for (let i = 0; i < contracts.length; i++) for (let j = i + 1; j < contracts.length; j++) {
+    if (contracts[i].files.some(a => contracts[j].files.some(b => {
+      const x = key(a), y = key(b); return x === y || x.startsWith(y + '/') || y.startsWith(x + '/');
+    }))) conflicts.push({ left: contracts[i].taskId, right: contracts[j].taskId });
+  }
+  return { executable: false, reason: selected ? 'candidate' : 'empty', candidates: selected ? [selected] : [],
+    writeSetReview: { parallel: false, sharedResources: 'unproven', truncated, contracts, unprovenTasks, conflicts } };
+}
+export async function readHandoffReport(repo: string, options?: { offlineQueue: OfflineQueueInput }): Promise<HandoffReport> {
+  const input = options === undefined ? undefined : structuredClone(options.offlineQueue);
+  const read = async () => {
+    const files = await loadHandoffFiles(repo), report = assembleHandoff(files);
+    if (input === undefined) return report;
+    let preview = offlineQueuePreview(files, report, input);
+    if (preview.reason === 'candidate') {
+      try { const project = await findProject(input.project); if (!samePath(await realpath(project.repo), await realpath(repo))) preview = { executable: false, reason: 'scope', candidates: [] }; }
+      catch { preview = { executable: false, reason: 'scope', candidates: [] }; }
+    }
+    if (preview.reason === 'candidate') {
+      const observation = await observeQueueRegistry(input.project);
+      preview = observation.state === 'invalid' ? { executable: false, reason: 'observation', candidates: [], observation }
+        : observation.state === 'busy' ? { executable: false, reason: 'busy', candidates: [], observation }
+          : { ...preview, observation };
+    }
+    return { ...report, queuePreview: preview };
+  };
+  return input === undefined ? read() : planningSnapshot(await realpath(repo), read);
 }
 
 // 起点一致性按这个指纹比：只把换行统一成 \n，其余一字不动，正文有任何差别指纹就不同。

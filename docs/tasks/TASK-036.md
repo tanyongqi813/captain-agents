@@ -1,11 +1,11 @@
 # TASK-036 — 执行通道有界读取探测与阶段证据
 
 - handoff_contract: `1`
-- status: `IN_PROGRESS`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `none`
-- current_attempt: `10`
+- current_attempt: `none`
 
 ## 业务结果
 
@@ -51,3 +51,7 @@
 
 - expected_primary_files: `4`
 - exception_reason: `生命周期/授权原子链须同时接核心启动、单次消费和外层消费者及测试；不能留下独立组漏杀或异步准备后绕过审批的半接线。`
+
+## 整项收口（2026-11-30，ADR-005）
+
+离线探测部分（无输出、只开始不退出、刷屏、超时、进程树清理、临时仓库）有替身证据（37 项中 36 项通过）。剩下的真实手动入口和审批时钟缺陷（测试「无审批/错误动作/身份变更零启动，过期与回退拒绝」在负载下会失败）转到 TASK-058。 最新一轮复审已经通过，按 ADR-005 整项判为 `PASSED_WITH_NOTES`，不再为本任务开新轮。

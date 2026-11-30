@@ -1,0 +1,12 @@
+# Implementation Report — TASK-026 / attempt-14
+- outcome: partial
+- handoff: checkpoint
+- stop_reason: scope_conflict
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: app/shared/ipc.ts, app/preload/index.ts, app/main/index.ts
+- completed_scope: 三个专门白名单/typed API/预加载invoke与主进程先guard后转13动作；无自动调用或启动。
+- remaining_gaps: 四工程types FAIL，统一test/ui/fixtures.tsx默认桥缺三个必填方法，属白名单外；未放宽类型，需15单文件补夹具后验收。
+- anchors_touched: channels/XaBridge/preload/main queueConsent handlers。
+- verification: planning PASS；npm run typecheck FAIL TS2322 fixtures.tsx:121；git diff --check PASS。latest_code_covered: yes，但运行接线验收未通过，不称切片通过。
+- active_findings: F-04 unresolved（新增API与统一测试桥未同步）。
+- scope_or_baseline_notes: 主进程guard先行逐段审查正确；13动作/core代码未改、通过证据保持，不冒称Electron窗口已验。无真实记录创建/调用/收费/提交部署。

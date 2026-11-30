@@ -170,3 +170,17 @@ test('桌面消费器不重入，停止后不再唤醒；异常只传固定信�
   const a = scheduler.wake(), b = scheduler.wake(); assert.equal(a, b);
   scheduler.stop(); release(); await scheduler.settled(); await scheduler.wake(); assert.equal(calls, 1);
 });
+
+test('回退汇总只消费受控候选与固定原因，不复制日志；旧通知不新增摘要', async t => {
+  await isolated(t);
+  const queue: NonNullable<NoticeSource['writerQueue']> = { order: ['codex:high', 'grok:high'], index: 1,
+    outcomes: [{ review: 'fixture-review', writer: 'codex:high', job: 'fixture-job', reason: 'process_error' }] };
+  const events = await consumeOwnerNotices({ credentials: async () => null, source: async () => [source({ writerQueue: queue })], now: () => at });
+  assert.equal(events[0].handoff!.end, 'stopped');
+  assert.match(ownerNoticeText(events[0]), /已停止继续换人/);
+  const text = ownerNoticeText(events[0]); assert.match(text, /codex:high（进程异常退出）/);
+  assert.doesNotMatch(text, /fixture-review|fixture-job/);
+  const invalid = structuredClone(events[0]); invalid.handoff!.tried[0].writer = 'sk-secret/invalid';
+  assert.doesNotMatch(ownerNoticeText(invalid), /sk-secret/);
+  const old = { ...events[0] }; delete old.handoff; assert.doesNotMatch(ownerNoticeText(old), /写手回退|已试候选/);
+});

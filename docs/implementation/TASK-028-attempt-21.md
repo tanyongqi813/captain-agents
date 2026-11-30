@@ -1,0 +1,11 @@
+# TASK-028 attempt-21 实施报告
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/planning-transaction.ts、src/core/autopilot-engine.ts、test/lead-runtime.test.ts
+- completed_scope: 正常stop/重复stop/正常无选项冷step接项目释放；lease新增cancelled/stopped终态。两遍完整登记清单拒绝坏记录/链接/变化，实际己方任务终结且PID退出才释放，未知starting保持；不捏造outcome/patch、不退款。明确notStarted最终退避耗尽在现有docs锁内释放。原归属发布0/3/6断点且决定尚未存run时，正常停止仅恢复同身份pending事务再取消，不生成执行决定/任务。
+- verification: 中断前10/10 PASS30.528秒；本轮补充发布保存窗口后最新13/13 PASS44.366秒+四工程types PASS；新增活worker先拒绝释放、退出后正常冷释放1/1 PASS3.492秒；事务/历史/split13/13 PASS10.101秒；diff PASS，无失败/纠偏。
+- active_findings: none
+- remaining_gaps: F03真实执行基准和生产成组验收仍未批准，正常correct自动返工仍待TASK045；不支持跨登记库/新run强抢或独立硬截止。
+- scope_or_baseline_notes: 上一轮被用户中断，21代码/10项证据保留，本轮接续补验未重做20。原报告/尝试次数/成果字节保持；释放后后继事务可发布，冷重读幂等。未真实网络模型凭据收费/安装部署/提交push，所有dirty保留。

@@ -1,7 +1,7 @@
 # TASK-029 — 有序写手回退与最终失败通知
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-027[PASSED|PASSED_WITH_NOTES], TASK-028[PASSED|PASSED_WITH_NOTES]`
@@ -47,6 +47,8 @@
 
 ## 长期约束
 
+依据开发策略纠正，引用027/028/045已过离线接口允许默认关闭显式替身切片，正式依赖/真实换人授权不解除。候选来自平台明确配置而非模型回包。首批run队列schema、flow决定保存、engine唯一启动与实际测试是不可拆四文件数据流例外；只对process_error/旧进程已退/绝对空补丁的明确handoff实施，其他情况保守求助。
+
 - 候选顺序不得被执行者回包改写。
 - 换人不能绕过额度、成本、隔离、网络或项目授权，且计入总预算。
 
@@ -54,3 +56,10 @@
 
 - expected_primary_files: `3`
 - exception_reason: `none`
+
+## 正常显式候选配置
+新增fallbackWriters为初始写手之外最多5个有序选项，只接受明确leadReview/独立reviewer/关网。保存configured=true的writerQueue由正常flow与engine消费，旧离线队列无该标志不获得新权限；真实默认start/find沿既有dispatch与登记查找执行。模型不得选人或重排，未知供应商分类不推断。此配置/持久schema/正常消费/CLI参数/实际流程测试为不可分割5文件例外，不涉及真实调用启用。
+
+## 整项收口（2026-11-30，ADR-005）
+
+有序回退、目标不变、保守求助、通知去重、单写手与总预算都有替身测试证据。真实限流、登录、额度和飞书通知挪到发布清单。 最新一轮复审已经通过，按 ADR-005 整项判为 `PASSED_WITH_NOTES`，不再为本任务开新轮。

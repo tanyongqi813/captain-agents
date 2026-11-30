@@ -1,7 +1,7 @@
 # TASK-045 — 修复胶囊自动续跑与执行器回退
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-028[PASSED|PASSED_WITH_NOTES]`
@@ -41,5 +41,13 @@
 - 新执行器不得继承未核对的外部副作用或超出 Capsule 的上下文。
 
 ## 微批边界
+
+依据2026-10-28/29开发策略纠正，引用TASK-02804–16已过离线事务、运行保存及启动资格接口，允许显式替身路径独立离线实施。正式TASK-028依赖、不可变基准及生产启用仍未满足，IN_PROGRESS不表示机器READY或真实续跑许可。
 - expected_primary_files: `3`
 - exception_reason: `none`
+
+正常correct数据流允许四文件原子批：lead-runtime.ts统一发布消费者/已领取来源读取，autopilot-flow.ts正常复审接线，autopilot-engine.ts正常执行能力适配与执行后复审，test/lead-runtime.test.ts实际worker闭环。平台发布服务作为显式依赖注入，默认无服务仍拒绝；替身仅替代外部发布/worker，不新增offline专用模式。真实Git基准/生产启用仍需028 F03，不能由适配器接口自动解除。
+
+## 整项收口（2026-11-30，ADR-005）
+
+原会话续跑、缺会话回退新写手、冷重放唯一启动、有界重试和旧来源拒绝都有替身证据（与 029/046 共用的 lead-runtime 等套件全部通过）。真实 Codex 会话续跑挪到发布清单。 最新一轮复审已经通过，按 ADR-005 整项判为 `PASSED_WITH_NOTES`，不再为本任务开新轮。

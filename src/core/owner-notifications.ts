@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { mkdir, readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { selection } from './workers.ts';
 import { paths } from './paths.ts';
 import { hasCode, readJson, withLock, writeJson } from './fsx.ts';
 import { listAutopilots } from './autopilot.ts';
@@ -14,6 +15,7 @@ export type FeishuCredentials = { webhook: string; secret?: string };
 export type DeliveryError = 'network' | 'rate_limit' | 'server' | 'response' | 'connection';
 export type OwnerNotice = {
   version: 1; id: string; run: string; task: string; project: string; at: string;
+  handoff?: { end: 'exhausted' | 'stopped'; tried: { writer: string; reason: 'process_error' }[] };
   code?: OwnerCode; budget?: 'minutes' | 'attempts' | 'nodes' | 'usage';
   state: 'pending' | 'delivered' | 'handled' | 'expired' | 'paused' | 'exhausted';
   attempts: number; nextAt: string; deliveredAt?: string; error?: DeliveryError;
@@ -30,7 +32,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const RUN = /^\d{4}-\d{4}-auto(?:-\d+)?$/;
 const TASK = /^TASK-\d{1,6}$/;
 const STATES = ['pending', 'delivered', 'handled', 'expired', 'paused', 'exhausted'];
-const KEYS = ['version', 'id', 'run', 'task', 'project', 'at', 'code', 'budget', 'state', 'attempts', 'nextAt', 'deliveredAt', 'error'];
+const KEYS = ['version', 'id', 'run', 'task', 'project', 'at', 'code', 'budget', 'state', 'attempts', 'nextAt', 'deliveredAt', 'error', 'handoff'];
 const when = (v: unknown): v is string => typeof v === 'string' && v.length <= 40 && Number.isFinite(Date.parse(v));
 const safeProject = (name: string) => /^[\p{L}\p{N}_-]{1,40}$/u.test(name) && !/[A-Za-z0-9_-]{24}/.test(name) ? name : '已登记项目';
 export const ownerNoticesDir = () => join(paths().home, 'owner-notifications');
@@ -38,6 +40,20 @@ const noticeFile = (id: string) => {
   if (!UUID.test(id)) throw new Error('通知事件编号不对。');
   return join(ownerNoticesDir(), `${id}.json`);
 };
+function validHandoff(value: unknown): value is NonNullable<OwnerNotice['handoff']> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  if (Object.keys(r).some(k => !['end', 'tried'].includes(k)) || !['exhausted', 'stopped'].includes(String(r.end))
+    || !Array.isArray(r.tried) || r.tried.length < 1 || r.tried.length > 6) return false;
+  const seen = new Set<string>();
+  for (const item of r.tried) {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || Object.keys(item).some(k => !['writer', 'reason'].includes(k))
+      || typeof item.writer !== 'string' || item.writer.length > 100 || item.reason !== 'process_error' || seen.has(item.writer)) return false;
+    try { selection(item.writer); } catch { return false; }
+    seen.add(item.writer);
+  }
+  return true;
+}
 function parseNotice(value: unknown): OwnerNotice {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('通知账本格式不对。');
   const r = value as Record<string, unknown>;
@@ -45,6 +61,7 @@ function parseNotice(value: unknown): OwnerNotice {
     || typeof r.run !== 'string' || !RUN.test(r.run) || typeof r.task !== 'string' || !TASK.test(r.task)
     || typeof r.project !== 'string' || safeProject(r.project) !== r.project || !when(r.at) || !when(r.nextAt)
     || !STATES.includes(String(r.state)) || !Number.isInteger(r.attempts) || Number(r.attempts) < 0 || Number(r.attempts) > NOTICE_MAX_ATTEMPTS
+    || r.handoff !== undefined && !validHandoff(r.handoff)
     || r.code !== undefined && !isOwnerCode(r.code)
     || r.budget !== undefined && !['minutes', 'attempts', 'nodes', 'usage'].includes(String(r.budget))
     || r.deliveredAt !== undefined && !when(r.deliveredAt)
@@ -77,7 +94,8 @@ export function checkFeishuCredentials(value: unknown): FeishuCredentials {
 }
 export function ownerNoticeText(event: OwnerNotice): string {
   const reason = event.code ? ownerReasons[event.code] : event.budget ? '无人看守预算已用完，请主人接手。' : '无人看守已经停止自动处理，请主人查看。';
-  return `派活工作台：需要主人处理\n项目：${safeProject(event.project)}\n任务：${event.task}\n执行：${event.run}\n原因：${reason}\n时间：${event.at}\n事件：${event.id.slice(0, 8)}\n请在工作台查看执行记录和证据。`;
+  const handoff = event.handoff && validHandoff(event.handoff) ? `\n写手回退：${event.handoff.end === 'exhausted' ? '候选已用尽' : '已停止继续换人'}\n已试候选：${event.handoff.tried.map(x => `${x.writer}（进程异常退出）`).join('、')}` : '';
+  return `派活工作台：需要主人处理\n项目：${safeProject(event.project)}\n任务：${event.task}\n执行：${event.run}\n原因：${reason}${handoff}\n时间：${event.at}\n事件：${event.id.slice(0, 8)}\n请在工作台查看执行记录和证据。`;
 }
 export function feishuPayload(text: string, credentials: FeishuCredentials, now: number): string {
   checkFeishuCredentials(credentials);
@@ -126,7 +144,7 @@ export async function sendFeishu(text: string, credentials: FeishuCredentials, r
   } catch { return 'network'; }
   finally { if (timer) clearTimeout(timer); }
 }
-export type NoticeSource = Pick<AutopilotRun, 'id' | 'state' | 'ownerEvent' | 'ownerCode' | 'limit' | 'taskId' | 'project' | 'ended'>;
+export type NoticeSource = Pick<AutopilotRun, 'id' | 'state' | 'ownerEvent' | 'ownerCode' | 'limit' | 'taskId' | 'project' | 'ended'> & Partial<Pick<AutopilotRun, 'writerQueue'>>;
 export type NoticeDeps = {
   credentials: () => Promise<FeishuCredentials | null>;
   request?: FeishuRequest; now?: () => number;
@@ -143,8 +161,11 @@ async function syncNotices(runs: NoticeSource[], now: number) {
   for (const run of runs) {
     if (run.state !== 'needs_owner' || !run.ownerEvent || !UUID.test(run.ownerEvent) || events.some(e => e.id === run.ownerEvent)) continue;
     if (!RUN.test(run.id) || !TASK.test(run.taskId) || !when(run.ended)) continue;
+    const queue = run.writerQueue;
+    const summary = queue && { end: queue.outcomes.length === queue.order.length && queue.index + 1 === queue.order.length ? 'exhausted' as const : 'stopped' as const,
+      tried: queue.outcomes.map(x => ({ writer: x.writer, reason: x.reason })) };
     const event: OwnerNotice = { version: 1, id: run.ownerEvent, run: run.id, task: run.taskId, project: safeProject(run.project), at: run.ended,
-      ...(run.ownerCode ? { code: run.ownerCode } : {}), ...(run.limit ? { budget: run.limit } : {}), state: 'pending', attempts: 0, nextAt: run.ended };
+      ...(run.ownerCode ? { code: run.ownerCode } : {}), ...(summary && validHandoff(summary) ? { handoff: structuredClone(summary) } : {}), ...(run.limit ? { budget: run.limit } : {}), state: 'pending', attempts: 0, nextAt: run.ended };
     events.push(event); await writeJson(noticeFile(event.id), event);
   }
   for (const event of events) {

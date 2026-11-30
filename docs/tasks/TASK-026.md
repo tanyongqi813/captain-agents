@@ -1,11 +1,11 @@
 # TASK-026 — 项目内与跨项目授权并行队列
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `IN_PROGRESS`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-025[PASSED|PASSED_WITH_NOTES], TASK-027[PASSED|PASSED_WITH_NOTES], TASK-028[PASSED|PASSED_WITH_NOTES], TASK-029[PASSED|PASSED_WITH_NOTES], TASK-030[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `none`
+- current_attempt: `16`
 
 ## 业务结果
 
@@ -51,11 +51,15 @@
 
 ## 长期约束
 
+依据开发策略纠正，引用025契约与028读屏障/029离线唯一启动证据，可在正式依赖未通过时实施只读、显式offline_fixture授权预览。该输入是内存规划草案，不是持久授权或机器领取许可。预览始终executable=false、单项目至多一个候选；首批不声称并行/公平性/预算分配已实现。未显式请求预览时旧报告格式不变。
+
 - 默认关闭，只在主人显式授权的项目、预算、并发和执行者范围内领取。
 - 无法证明写集不冲突时必须串行，不等 Git 合并时才发现冲突。
 - 并行不放大单任务的尝试上限，不允许多个负责人同时改写同一任务状态。
 
+离线夹具周期采用显式预算预扣：一次预留消耗一次尝试与明确seconds额度；这是保守额度占用，不是实际执行时长/收费。scope/epoch不可改，未知预留不退款或重派；真实授权创建/撤销与运行绑定另行接入，不能将该夹具记录当实际运行许可。
+
 ## 微批边界
 
-- expected_primary_files: `3`
-- exception_reason: `none`
+- expected_primary_files: `4`
+- exception_reason: `离线周期准入、实际登记观察、自有执行器路径与真实进程验证为不可拆安全数据流`

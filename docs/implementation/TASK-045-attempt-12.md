@@ -1,0 +1,11 @@
+# TASK-045 attempt-12 实施报告
+- outcome: partial
+- handoff: checkpoint
+- stop_reason: scope_conflict
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/autopilot-engine.ts、src/core/planning-transaction.ts、test/lead-runtime.test.ts
+- completed_scope: normal明确session_unavailable+同run/token+notStarted/空jobs可消费refused；准备一次原job fallback；三类错误拒绝均保持unknown不重发。默认真实适配器不生成该分类。
+- verification: types/diff PASS；4项3PASS/1FAIL11.423秒。正向在写prepared+fallback时被原assertRun“规划回退来源无效”拒绝，未完成新worker闭环；不能称功能通过。
+- active_findings: F-09 unresolved：持久Action缺少明确会话拒绝证据与其严格校验，现有validator禁止prepared fallback。
+- remaining_gaps: 需新增Action.sessionRefusal的精确来源/未启动证据并验证，不可直接删除原prepared保护。autopilot.ts在12白名单外，停止此批，13新三文件接口纠偏合同。
+- scope_or_baseline_notes: 12未用纠偏额度，但需要白名单外不可分割类型/校验迁移，按合同停并由负责人另立delta；不以新合同规避次数上限。无真实网络模型凭据收费/安装部署/提交push。

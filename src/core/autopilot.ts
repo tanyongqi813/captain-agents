@@ -9,11 +9,13 @@ import { readSettings } from './settings.ts';
 import { checkChoice } from './policy.ts';
 import { selection } from './workers.ts';
 import { readyTask } from './plan-dispatch.ts';
+import { contractMetadata, capsuleFingerprint, sourceAnchors } from './task-plan.ts';
 import { checkSplitGraph, isDiagnosisAction, isOwnerCode, MAX_SPLIT_DEPTH, ownerReasons } from './autopilot-diagnosis.ts';
 import type { DiagnosisAction, OwnerCode, SplitNode } from './autopilot-diagnosis.ts';
 import type { Job } from './job.ts';
 import { stateNames } from './autopilot-state.ts';
-import { assertLeadRuntime, makeLeadRuntime, trustedLead } from './lead-runtime.ts';
+import { assertLeadRuntime, currentLeadCapsule, leadContinueMarker, makeLeadRuntime, trustedLead } from './lead-runtime.ts';
+import type { SplitExecution } from './split-execution.ts';
 import type { LeadRuntime } from './lead-runtime.ts';
 import { assertCapsuleInStart } from './dispatch.ts';
 export { stateNames };
@@ -70,6 +72,10 @@ export const MAX_DIAGNOSES_PER_NODE = 3;
 // phase：这个动作是写手在干（execute）还是只读故障诊断在工作（diagnose）；旧登记没有这一字段，按 execute 读。
 // mode：诊断决定"补做"时是 continue（叫醒上一轮那件活，保住副本里的改动），其余是 execute（从起点新派）。
 export type AutopilotAction = {
+  handoff?: { review: string; previous: string; candidate: string; capsule: string; stage: 'prepared' | 'starting' | 'started' };
+  planning?: { review: string; candidate: string; capsule: string; stage: 'prepared' | 'starting' | 'started'; fallback?: string;
+    sessionRefusal?: { kind: 'session_unavailable'; job: string; notStarted: true };
+    retry?: { count: 1; until: string }; restart?: { job: string; until: string } };
   token: string; node: string; attempt: number; at: string; jobs?: string[];
   phase?: 'execute' | 'diagnose' | 'review'; mode?: 'execute' | 'continue' | 'retry'; prompt?: string;
   retrySource?: string[];
@@ -87,7 +93,8 @@ export type AutopilotAttempt = {
   patch?: string;
 };
 export type AutopilotNode = { id: string; depth: number; state: 'pending' | 'running' | 'passed' | 'failed' | 'split'; attempts: number; continues: number; retries: number; parent?: string; task?: SplitNode };
-export type AutopilotReview = { token: string; node: string; at: string; candidate: string; jobs?: string[]; verdict?: 'pass' | 'changes' | 'unclear'; usage?: { read: number; cached: number; out: number } };
+export type SplitJoinProof = { source: string; text: string; stage: 'prepared' | 'starting' | 'started'; children: { taskId: string; attempt: string; spec: string; capsule: string; review: string }[] };
+export type AutopilotReview = { splitJoin?: SplitJoinProof; token: string; node: string; at: string; candidate: string; jobs?: string[]; verdict?: 'pass' | 'changes' | 'unclear'; usage?: { read: number; cached: number; out: number } };
 export type AutopilotFlow = {
   version: 1 | 2; reviewer: string; accepted: string;
   lead?: LeadRuntime;
@@ -110,7 +117,10 @@ export type AutopilotDiagnosis = {
 // 诊断给出的候选子任务图（TASK-010 只存，不执行；执行见 TASK-011）。
 export type AutopilotSplit = { at: string; source: string; nodes: SplitNode[] };
 
+export type OfflineQueueBinding = { mode: 'offline_fixture'; epoch: string; request: string; source: string };
 export type AutopilotRun = {
+  splitExecution?: SplitExecution;
+  offlineQueue?: OfflineQueueBinding;
   id: string;
   version: 1;
   // 起点：项目、仓库、分支起点提交（照创建那一刻的登记抄下来，之后改登记不影响这一台）。
@@ -119,6 +129,7 @@ export type AutopilotRun = {
   taskId: string; spec: string;
   // 主人的选择范围：选手写法（选手:强度[:fast]）、联网与读写快照。策略只存预设。
   who: string[];
+  writerQueue?: { configured?: true; order: string[]; index: number; outcomes: { review: string; writer: string; job: string; reason: 'process_error' }[] };
   network: boolean; ro: boolean;
   policy: AutopilotPolicy;
   state: AutopilotState;
@@ -148,9 +159,12 @@ export type AutopilotRun = {
   nextPrompt?: { node: string; mode: 'continue' | 'retry'; prompt: string };
   // 推进器（隔离外的后台进程）。
   pid?: number; pidSince?: number;
+  engineLease?: { token: string; at: number; until: number };
 };
 
 export type AutopilotStartOptions = {
+  fallbackWriters?: string[];
+  offlineQueue?: OfflineQueueBinding;
   project: string;
   taskId: string;
   who: string[];
@@ -215,6 +229,15 @@ export function assertRun(value: unknown, id: string, prefix = `无人看守 ${i
   if (!Array.isArray(who)) throw bad('选手范围不是 1–6 位');
   if (who.length < 1 || who.length > 6) throw bad('选手范围不是 1–6 位');
   for (const item of who) if (typeof item !== 'string' || !WHO_SHAPE.test(item)) throw bad('选手写法不对');
+  if (run.splitExecution !== undefined && (!run.flow || (run.flow as AutopilotFlow).version !== 2)) throw bad('子任务协调缺少负责人闭环');
+  if (run.writerQueue !== undefined && (!run.flow || (run.flow as AutopilotFlow).version !== 2)) throw bad('写手队列缺少负责人闭环');
+  if (run.offlineQueue !== undefined) {
+    const q = run.offlineQueue as OfflineQueueBinding;
+    if (!q || Object.keys(q).sort().join(',') !== 'epoch,mode,request,source' || q.mode !== 'offline_fixture'
+      || ![q.epoch, q.request].every(x => typeof x === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x))
+      || typeof q.source !== 'string' || !/^[0-9a-f]{64}$/.test(q.source) || run.network !== false || run.ro !== false
+      || (run.flow as AutopilotFlow)?.version !== 2 || (run.flow as AutopilotFlow)?.lead?.origin.fingerprint !== q.source) throw bad('离线队列归属无效');
+  }
   if (typeof run.network !== 'boolean') throw bad('联网快照不是真假值');
   if (typeof run.ro !== 'boolean') throw bad('只读快照不是真假值');
   // 策略只认三个预设，而且数值必须和预设逐项一致：手改数字等于放宽预算，一律不认。
@@ -247,6 +270,11 @@ export function assertRun(value: unknown, id: string, prefix = `无人看守 ${i
   // 推进器进程号：有就得是整数（0 或负数算"没有合法进程号"，交给恢复流程处理，不当成坏记录）。
   // 出生时间只在 Windows 上才有（macOS 那边 processSince 一律 undefined），所以它单独出现才算坏。
   if (run.pid !== undefined && (typeof run.pid !== 'number' || !Number.isInteger(run.pid))) throw bad('推进器进程号无效');
+  if (run.engineLease !== undefined) {
+    const lease = run.engineLease as NonNullable<AutopilotRun['engineLease']>;
+    if (!lease || Object.keys(lease).length !== 3 || typeof lease.token !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(lease.token)
+      || !Number.isFinite(lease.at) || lease.at < 0 || !Number.isFinite(lease.until) || lease.until - lease.at !== 30_000) throw bad('推进器租约无效');
+  }
   if (run.pidSince !== undefined) {
     if (run.pid === undefined) throw bad('有推进器启动时间却没有进程号');
     if (!isNumber(run.pidSince)) throw bad('推进器启动时间无效');
@@ -263,6 +291,8 @@ export function assertRun(value: unknown, id: string, prefix = `无人看守 ${i
     if (pending.jobs !== undefined && !isIds(pending.jobs)) throw bad('动作任务号无效');
     if (pending.phase !== undefined && !['execute', 'diagnose', 'review'].includes(String(pending.phase))) throw bad('动作类型不认识');
     if (pending.phase === 'review' && !run.flow) throw bad('审查动作缺少闭环登记');
+    if (pending.planning !== undefined && (!run.flow || (run.flow as AutopilotFlow).version !== 2)) throw bad('规划启动缺少负责人闭环');
+    if (pending.handoff !== undefined && (!run.flow || (run.flow as AutopilotFlow).version !== 2)) throw bad('写手切换缺少负责人闭环');
     if (pending.mode !== undefined && pending.mode !== 'execute' && pending.mode !== 'continue' && pending.mode !== 'retry') throw bad('动作方式不认识');
     if (pending.retrySource !== undefined && (!isIds(pending.retrySource) || !pending.retrySource.length)) throw bad('重试来源无效');
     if (pending.mode === 'retry' && pending.retrySource === undefined) throw bad('重试缺少来源');
@@ -332,16 +362,113 @@ export function assertRun(value: unknown, id: string, prefix = `无人看守 ${i
     for (const review of flow.reviews) {
       if (!review || !isText(review.token, 200) || !isWhen(review.at) || !nodes.some(n => n.id === review.node) || !hash(review.candidate)
         || review.jobs !== undefined && !isIds(review.jobs) || review.verdict !== undefined && !['pass', 'changes', 'unclear'].includes(review.verdict)) throw bad('审查记录无效');
+      if (review.splitJoin) {
+        const j = review.splitJoin;
+        if (flow.version !== 2 || review !== flow.reviews.at(-1) || flow.reviews.filter(r=>r.splitJoin).length !== 1 || Object.keys(j).sort().join(',') !== 'children,source,stage,text' || !hash(j.source) || typeof j.text !== 'string' || [...j.text].length > 12000
+          || !['prepared','starting','started'].includes(j.stage) || !Array.isArray(j.children) || !j.children.length || j.children.length > 16
+          || new Set(j.children.map(c=>c?.taskId)).size !== j.children.length || j.children.some(c=>!c || Object.keys(c).sort().join(',') !== 'attempt,capsule,review,spec,taskId'
+            || !/^TASK-\d{1,30}$/.test(c.taskId) || !/^\d{2,4}$/.test(c.attempt) || ![c.spec,c.capsule,c.review].every(hash))) throw bad('独立汇合快照无效');
+      }
       if (review.usage && (!isNumber(review.usage.read) || !isNumber(review.usage.cached) || !isNumber(review.usage.out))) throw bad('审查用量无效');
     }
     if (flow.version === 2) {
       const pendingAction = run.action as AutopilotAction | undefined; // 已由上面的 action 字段校验核对。
-      try { assertLeadRuntime(flow.lead, { taskId: String(run.taskId), reviewer: flow.reviewer, reviews: flow.reviews }); }
+      try { assertLeadRuntime(flow.lead, { taskId: String(run.taskId), reviewer: flow.reviewer, reviews: flow.reviews.filter(r=>!r.splitJoin) }); }
       catch { throw bad('负责人身份、胶囊或决定制品不合法'); }
-      if (nodes.length !== 1 || nodes[0].id !== run.taskId || run.nextPrompt || pendingAction?.phase === 'diagnose'
-        || pendingAction?.mode === 'continue' || pendingAction?.mode === 'retry'
+      const currentCapsule = currentLeadCapsule(flow.lead!);
+      const group=run.splitExecution as SplitExecution|undefined;
+      if(group){
+        const keys=(v:unknown,allowed:string[])=>!!v&&typeof v==='object'&&!Array.isArray(v)&&Object.keys(v).every(k=>allowed.includes(k));
+        if(!keys(group,['version','source','parentAttempt','parentSpec','decision','writer','reviewer','accepted','calls','phase','children'])||group.version!==1
+          ||![group.source,group.parentSpec,group.accepted].every(hash)||group.parentAttempt!==currentCapsule.attempt||group.writer!==who[0]||group.reviewer!==flow.reviewer
+          ||!isCount(group.calls)||group.calls>preset.attempts||!['children','joining'].includes(group.phase)||!Array.isArray(group.children)||!group.children.length||group.children.length>8
+          ||group.children.length+nodes.length>preset.nodes||new Set(group.children.map(c=>c?.taskId)).size!==group.children.length)throw bad('子任务集团归属或预算无效');
+        const tokens=new Set<string>();let calls=0;const paths:string[]=[];
+        for(const c of group.children){
+          if(!keys(c,['taskId','node','dependsOn','spec','cap','files','state','writer','reviewer','patch','failure','merge','audit','history','correction','resumeSeed','resumes','recovered'])||!/^TASK-\d{1,6}$/.test(c.taskId)||c.taskId===run.taskId
+            ||!isText(c.node,40)||!Array.isArray(c.dependsOn)||new Set(c.dependsOn).size!==c.dependsOn.length||c.dependsOn.some(id=>id===c.taskId||!group.children.some(x=>x.taskId===id))
+            ||typeof c.spec!=='string'||c.spec.length>524288||contractMetadata(c.spec).status!=='DRAFT'||contractMetadata(c.spec).parent_task!==run.taskId||contractMetadata(c.spec).parent_capsule!==group.source
+            ||!['pending','claimed','reviewing','correcting','merging','passed','failed'].includes(c.state)||!c.cap||c.cap.taskId!==c.taskId||!['01','02'].includes(c.cap.attempt)||c.cap.rel!==`docs/execution/${c.taskId}/attempt-${c.cap.attempt}.md`||contractMetadata(c.spec).current_attempt!==c.cap.attempt||contractMetadata(c.cap.text).task_id!==c.taskId||contractMetadata(c.cap.text).attempt!==c.cap.attempt
+            ||c.cap.fingerprint!==capsuleFingerprint(c.cap.text)||JSON.stringify(c.cap.anchors)!==JSON.stringify(sourceAnchors(c.cap.text))
+            ||!['READY','CLAIMED'].includes(contractMetadata(c.cap.text).dispatch_state)||!Array.isArray(c.files)||!c.files.length||c.files.length>32||new Set(c.files).size!==c.files.length)throw bad('独立子Task记录无效');
+          const capFiles=[...( /## 修改白名单\n([\s\S]*?)(?=\n## |$)/.exec(c.cap.text)?.[1]??'').matchAll(/^- `([^`]+)`[ \t]*$/gm)].map(m=>m[1]);
+          if(JSON.stringify(capFiles)!==JSON.stringify(c.files))throw bad('子Task写集来源无效');
+          for(const path of c.files){if(!isRelative(path)||/[\\*?:]/.test(path))throw bad('子Task写集无效');const key=path.normalize('NFC').toLowerCase();if(paths.some(x=>x===key||x.startsWith(key+'/')||key.startsWith(x+'/')))throw bad('子Task写集相交');paths.push(key);}
+          if(c.patch!==undefined&&!hash(c.patch)||c.audit!==undefined&&!hash(c.audit)||c.failure!==undefined&&!['worker_failed','scope_violation','review_rejected','reviewer_modified','usage_unknown'].includes(c.failure))throw bad('子Task终态证据无效');
+          if(c.history!==undefined&&(!Array.isArray(c.history)||c.history.length!==1)||Number(c.cap.attempt)-1!==(c.history?.length??0)||c.correction!==undefined&&(!hash(c.correction)||c.state!=='correcting')||c.resumeSeed!==undefined&&!hash(c.resumeSeed)||c.state==='correcting'&&(!c.correction||c.history?.length))throw bad('子Task返工历史或上限无效');
+          if(c.resumes!==undefined&&c.resumes!==1)throw bad('子Task运行恢复次数无效');
+          if(c.recovered!==undefined&&(!Array.isArray(c.recovered)||c.recovered.length!==1||c.resumes!==1||c.recovered.some(x=>!keys(x,['role','op'])||!['writer','reviewer'].includes(x.role)||x.op?.stage!=='done'||!x.op.job||!x.op.usage)))throw bad('子Task恢复历史无效');
+          for(const h of c.history??[]){if(!keys(h,['cap','writer','reviewer','patch','audit'])||!hash(h.patch)||!hash(h.audit)||!h.cap||h.cap.taskId!==c.taskId||h.cap.attempt!=='01'||h.cap.rel!==`docs/execution/${c.taskId}/attempt-01.md`||h.cap.fingerprint!==capsuleFingerprint(h.cap.text)||h.writer?.stage!=='done'||h.reviewer?.stage!=='done')throw bad('子Task旧轮证据无效');}
+          for(const o of [...(c.recovered??[]).map(x=>x.op),...(c.history??[]).flatMap(h=>[h.writer,h.reviewer]),c.writer,c.reviewer]){if(!o)continue;calls++;
+            if(!keys(o,['token','at','seed','worktree','branch','stage','job','usage'])||!isText(o.token,100)||tokens.has(o.token)||!isWhen(o.at)||!hash(o.seed)||!isText(o.worktree,4096)||!isText(o.branch,240)||!['reserved','preparing','prepared','starting','started','done'].includes(o.stage)
+              ||o.job!==undefined&&!isText(o.job,200)||o.usage!==undefined&&![o.usage.read,o.usage.cached,o.usage.out].every(isNumber))throw bad('子Task动作记录无效');tokens.add(o.token);
+          }
+          if(c.merge!==undefined&&(!Array.isArray(c.merge)||c.merge.length!==c.files.length||new Set(c.merge.map(x=>x.path)).size!==c.merge.length||c.merge.some(x=>!c.files.includes(x.path)||![x.before,x.after].every(h=>h==='missing'||hash(h)))))throw bad('子Task合并CAS证据无效');
+          if(c.state==='passed'&&(!c.patch||!c.audit||c.writer?.stage!=='done'||c.reviewer?.stage!=='done'||!c.merge))throw bad('子Task缺少接受证据');
+        }
+        if(calls+group.children.reduce((n,c)=>n+(c.recovered?0:c.resumes??0),0)!==group.calls||group.children.filter(c=>!['pending','passed','failed'].includes(c.state)).length>1||group.children.some(c=>c.state!=='pending'&&c.dependsOn.some(id=>!group.children.some(x=>x.taskId===id&&x.state==='passed'))))throw bad('子Task串行或依赖预算无效');
+        const d=group.decision,entry=flow.reviews.find(r=>r.token===d?.token);
+        if(!entry||d.reply.action!=='split'||group.parentAttempt!==currentCapsule.attempt||flow.reviews.some(r=>tokens.has(r.token))||(run.attempts as AutopilotAttempt[]).some(a=>tokens.has(a.token)))throw bad('集团原审查归属无效');
+        if(group.phase==='children'){
+          if(flow.lead!.decisions.some(x=>x.token===d.token)||isActiveState(run.state as AutopilotState)&&pendingAction?.token!==d.token)throw bad('集团协调动作无效');
+          try{assertLeadRuntime({...flow.lead!,decisions:[...flow.lead!.decisions,d]},{taskId:String(run.taskId),reviewer:flow.reviewer,reviews:flow.reviews.filter(r=>!r.splitJoin).map(r=>r.token===d.token?{...r,verdict:'changes',jobs:d.jobs}:r)});}catch{throw bad('集团原拆分编译证据无效');}
+        }else if(!group.children.every(c=>c.state==='passed')||JSON.stringify(flow.lead!.decisions.find(x=>x.token===d.token))!==JSON.stringify(d))throw bad('集团汇合状态无效');
+      }
+
+      const queue = run.writerQueue as AutopilotRun['writerQueue'];
+      if (queue !== undefined) {
+        if (!queue || queue.configured !== undefined && queue.configured !== true || !Array.isArray(queue.order) || queue.order.length < 1 || queue.order.length > 6
+          || queue.order.some(w => typeof w !== 'string' || !WHO_SHAPE.test(w)) || new Set(queue.order).size !== queue.order.length
+          || !Number.isInteger(queue.index) || queue.index < 0 || queue.index >= queue.order.length || who.length !== 1 || who[0] !== queue.order[queue.index]
+          || !Array.isArray(queue.outcomes) || queue.outcomes.length > queue.order.length || queue.outcomes.length > queue.index + 1
+          || new Set(queue.outcomes.map(o => o.review)).size !== queue.outcomes.length
+          || queue.outcomes.some((o, i) => !o || !isText(o.review, 100) || !isText(o.job, 200) || o.writer !== queue.order[i] || o.reason !== 'process_error')) throw bad('有序写手队列无效');
+      }
+      if (pendingAction?.handoff) {
+        const h = pendingAction.handoff, d = flow.lead!.decisions.at(-1), previous = queue?.outcomes.at(-1);
+        if (!queue || !d || d.reply.action !== 'handoff' || h.review !== d.token || h.candidate !== d.reply.binding.candidate
+          || h.capsule !== currentCapsule.fingerprint || previous?.review !== h.review || previous.job !== h.previous
+          || pendingAction.phase !== 'execute' || pendingAction.mode !== undefined || pendingAction.planning !== undefined
+          || !['prepared', 'starting', 'started'].includes(h.stage) || h.stage === 'started' && !pendingAction.jobs?.length) throw bad('写手切换绑定无效');
+      }
+      if (pendingAction?.planning) {
+        const p = pendingAction.planning, decision = flow.lead!.decisions.at(-1);
+        if (!p || !['prepared', 'starting', 'started'].includes(p.stage) || pendingAction.mode !== 'continue'
+          || pendingAction.phase !== 'execute' || !decision || decision.token !== p.review || decision.reply.action !== 'correct'
+          || decision.reply.binding.candidate !== p.candidate || p.capsule !== currentCapsule.fingerprint
+          || contractMetadata(currentCapsule.text).dispatch_state !== 'CLAIMED'
+          || pendingAction.token === p.review || p.stage === 'started' && !pendingAction.jobs?.length) throw bad('规划启动绑定无效');
+        if (p.retry !== undefined && (p.retry?.count !== 1 || !isWhen(p.retry.until)
+          || Date.parse(p.retry.until) < Date.parse(pendingAction.at))) throw bad('规划退避记录无效');
+        if (p.restart !== undefined) {
+          const prior = (run.attempts as AutopilotAttempt[]).filter(a => a.node === pendingAction.node && a.attempt < pendingAction.attempt).at(-1);
+          if (!p.restart || !isWhen(p.restart.until) || Date.parse(p.restart.until) < Date.parse(pendingAction.at)
+            || prior?.jobs?.length !== 1 || prior.jobs[0] !== p.restart.job || pendingAction.resume !== undefined) throw bad('规划恢复来源无效');
+        }
+        if (p.sessionRefusal !== undefined) {
+          const refused = p.sessionRefusal;
+          const prior = (run.attempts as AutopilotAttempt[]).filter(a=>a.node===pendingAction.node && a.attempt<pendingAction.attempt).at(-1);
+          if (!refused || typeof refused !== 'object' || Array.isArray(refused) || Object.keys(refused).sort().join(',') !== 'job,kind,notStarted'
+            || refused.kind !== 'session_unavailable' || refused.notStarted !== true || prior?.jobs?.length !== 1
+            || refused.job !== prior.jobs[0] || p.fallback !== refused.job || pendingAction.resume !== undefined
+            || p.stage === 'prepared' && !!pendingAction.jobs?.length) throw bad('会话拒绝绑定无效');
+        }
+        if (p.fallback !== undefined) {
+          const prior = (run.attempts as AutopilotAttempt[]).filter(a => a.node === pendingAction.node && a.attempt < pendingAction.attempt).at(-1);
+          if (typeof p.fallback !== 'string' || prior?.jobs?.length !== 1 || prior.jobs[0] !== p.fallback
+            || p.stage === 'prepared' && p.sessionRefusal === undefined || pendingAction.resume !== undefined) throw bad('规划回退来源无效');
+        }
+      }
+      const nextPrompt = run.nextPrompt as AutopilotRun['nextPrompt'];
+      const boundedContinue = nextPrompt === undefined || nextPrompt.node === run.taskId
+        && nextPrompt.mode === 'continue' && nextPrompt.prompt === leadContinueMarker(currentCapsule);
+      const boundedAction = pendingAction?.mode === undefined || pendingAction.mode === 'continue'
+        && pendingAction.node === run.taskId && pendingAction.prompt === leadContinueMarker(currentCapsule);
+      if (nodes.length !== 1 || nodes[0].id !== run.taskId || !boundedContinue || pendingAction?.phase === 'diagnose'
+        || !boundedAction || pendingAction?.mode === 'retry'
         || flow.lead!.decisions.some(d => d.token === pendingAction?.token)) throw bad('新负责人协议不能混用旧细拆或自由提示词恢复');
-      if (nodes[0].state === 'passed' && !flow.lead!.decisions.some(d => d.reply.action === 'accept' && d.reply.binding.candidate === flow.accepted)) throw bad('节点没有负责人接受证据');
+      if (nodes[0].state === 'passed' && !flow.lead!.decisions.some(d => d.reply.action === 'accept' && d.reply.binding.candidate === flow.accepted)
+        && !(group?.phase==='joining' && flow.reviews.at(-1)?.splitJoin?.source===group.source && flow.reviews.at(-1)?.verdict==='pass' && flow.reviews.at(-1)?.candidate===flow.accepted)) throw bad('节点没有负责人接受证据');
     } else if (flow.lead !== undefined) throw bad('旧闭环不能携带新负责人协议记录');
     if (flow.verification && (typeof flow.verification.ok !== 'boolean' || !isWhen(flow.verification.at) || !isNumber(flow.verification.seconds)
       || !Array.isArray(flow.verification.steps) || flow.verification.steps.some(s => !s || typeof s.cmd !== 'string' || typeof s.ok !== 'boolean'
@@ -515,6 +642,8 @@ const reserveAutopilot = async (now: Date): Promise<string> => {
 
 export async function createAutopilot(options: AutopilotStartOptions, now = new Date()): Promise<AutopilotRun> {
   if (!options || typeof options !== 'object') throw new Error('无人看守的启动参数格式不对。');
+  options = structuredClone(options);
+  if (options.offlineQueue && (!options.leadReview || options.expectedNetwork !== false || options.ro)) throw new Error('离线队列只允许关闭网络的负责人登记。');
   if (typeof options.project !== 'string') throw new Error('请用 --project 指定已登记的项目。');
   const projectName = safeName(options.project);
   if (typeof options.taskId !== 'string' || !/^TASK-\d{1,6}$/.test(options.taskId)) {
@@ -532,6 +661,17 @@ export async function createAutopilot(options: AutopilotStartOptions, now = new 
     throw new Error('自动审查闭环必须明确选择一位可写执行者和另一位只读审查者。');
   }
 
+  let writerOrder: string[] | undefined;
+  if (options.fallbackWriters !== undefined) {
+    const fallback = options.fallbackWriters;
+    if (!options.leadReview || !options.reviewer || options.who.length !== 1 || options.ro || !Array.isArray(fallback) || !fallback.length || fallback.length > 5
+      || fallback.some(w=>typeof w!=='string'||!WHO_SHAPE.test(w))) throw new Error('有序回退需要明确负责人、独立审查者和1–5个候选写手。');
+    writerOrder = [options.who[0],...fallback];
+    const choices = writerOrder.map(selection);
+    const identities = choices.map(w=>JSON.stringify([w.who,w.effort,!!w.fast]));
+    if (new Set(identities).size !== identities.length || choices.some(w=>w.who===selection(options.reviewer!).who)) throw new Error('候选写手不得重复或兼任独立审查者。');
+  }
+
   const project = await findProject(projectName).catch(error => {
     // 没登记的项目给中文说法，不把 ENOENT 抛给主人。
     if (hasCode(error, 'ENOENT')) throw new Error(`没有登记叫 ${projectName} 的项目，请先运行 xagents project add。`);
@@ -539,6 +679,8 @@ export async function createAutopilot(options: AutopilotStartOptions, now = new 
   });
   const settings = await readSettings();
   if (options.expectedNetwork !== undefined && (typeof options.expectedNetwork !== 'boolean' || options.expectedNetwork !== settings.networkAllowed)) throw new Error('联网设置已经变化，请重新确认后启动。');
+  if (writerOrder && settings.networkAllowed) throw new Error('联网时不开放自动换人，请关闭网络后重新确认。');
+  for (const writer of writerOrder ?? []) checkChoice(settings.workers, selection(writer));
   if (settings.archivedProjects.includes(project.name)) throw new Error('这个项目已归档，请先取消归档再启动无人看守。');
   // 选手范围必须在 roster 与主人策略之内（收窄可以，放宽不行）；真正的派活还会再校验一次。
   const choices = options.who.map(item => selection(item));
@@ -546,6 +688,7 @@ export async function createAutopilot(options: AutopilotStartOptions, now = new 
   if (options.reviewer) checkChoice(settings.workers, selection(options.reviewer));
   // 权威校验：重新读项目的任务规划，只有 TASK-006 判定为可执行的任务才能启动。
   const { task, capsule } = await readyTask(project.name, options.taskId);
+  if (options.offlineQueue && options.offlineQueue.source !== capsule.fingerprint) throw new Error('离线预留来源已变化。');
   const base = await projectBase(project.repo);
   if (!/^[0-9a-f]{7,64}$/.test(base)) throw new Error('这个项目的起点提交读不出来（仓库可能还没有提交），请先在仓库里提交一次。');
   // 新协议在登记及创建自治副本之前复用规划派发的同一道起点闸门。
@@ -561,8 +704,10 @@ export async function createAutopilot(options: AutopilotStartOptions, now = new 
     const id = await reserveAutopilot(now);
     const run: AutopilotRun = {
       id, version: 1,
+      ...(options.offlineQueue ? { offlineQueue: options.offlineQueue } : {}),
       project: project.name, repo: project.repo, base,
       taskId: task.id, spec: task.spec ?? `docs/tasks/${task.id}.md`,
+      ...(writerOrder ? { writerQueue:{configured:true as const,order:writerOrder,index:0,outcomes:[]} } : {}),
       who: [...options.who], network: settings.networkAllowed, ro: options.ro === true,
       policy: { ...policy }, state: 'planning',
       created: createdAt, updated: createdAt,
@@ -590,11 +735,11 @@ async function projectBase(repo: string): Promise<string> {
 // 外部 AI 尝试的总数：写手的每一轮 + 每一次负责人诊断。预设里的"4/10/16 次"是这台执行能调用 AI 的总次数，
 // 诊断同样花额度和时间，所以必须一起算（docs/tasks/TASK-010.md 评审第 2 条）。写手序号仍单独存在 attemptCount 里。
 export function aiAttempts(run: AutopilotRun): number {
-  return run.attemptCount + (run.diagnoses?.length ?? 0) + (run.flow?.reviews.length ?? 0);
+  return run.attemptCount + (run.diagnoses?.length ?? 0) + (run.flow?.reviews.length ?? 0) + (run.splitExecution?.calls ?? 0);
 }
 export function budgetUsed(run: AutopilotRun): { minutes: number; attempts: number; nodes: number; usage: number } {
   const usage = run.usage ? run.usage.read + run.usage.cached + run.usage.out : 0;
-  return { minutes: run.elapsedSeconds / 60, attempts: aiAttempts(run), nodes: run.nodeCount, usage };
+  return { minutes: run.elapsedSeconds / 60, attempts: aiAttempts(run), nodes: run.nodeCount+(run.splitExecution?.children.length??0), usage };
 }
 
 // 哪一项预算先到就返回哪一项；都没到返回 null。判定用 >=：到了上限就不许再动外部工作。

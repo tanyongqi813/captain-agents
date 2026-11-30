@@ -1,3 +1,4 @@
+import { readQueueConsents, recordQueueConsent, revokeQueueConsent } from '../../src/core/queue-consent.ts';
 import { startAutopilot, stopAutopilot } from '../../src/core/autopilot-engine.ts';
 import { safeName } from '../../src/core/paths.ts';
 import type { AutopilotInput } from '../shared/ipc.ts';
@@ -35,6 +36,28 @@ export function autopilotActions(refresh: () => Promise<void>, deps = { start: s
       if (args.length !== 1 || typeof args[0] !== 'string' || !/^\d{4}-\d{4}-auto(?:-\d+)?$/.test(args[0])) throw new Error('无人看守编号不对。');
       try { await deps.stop(args[0]); await refresh().catch(() => {}); }
       catch (error) { throw new Error(redactText(error instanceof Error ? error.message : '停止失败，请检查执行证据。', 300)); }
+    },
+  };
+}
+
+// 专门同意记录通道；没有start依赖，不把保存范围视为开放派发。
+export function queueConsentActions(refresh: () => Promise<void>, deps = { read: readQueueConsents, record: recordQueueConsent, revoke: revokeQueueConsent }) {
+  return {
+    async read(args: unknown[]) {
+      if (args.length) throw new Error('读取队列同意不需要参数。');
+      return deps.read();
+    },
+    async record(args: unknown[]) {
+      const v = args[0];
+      if (args.length !== 1 || !v || typeof v !== 'object' || Array.isArray(v)
+        || Object.keys(v).length !== 3 || Object.keys(v).some(k => !['confirmed', 'request', 'scope'].includes(k))
+        || (v as { confirmed?: unknown }).confirmed !== true) throw new Error('请明确确认队列项目、预算和停止条件。');
+      const { request, scope } = v as { request: unknown; scope: unknown };
+      const result = await deps.record({ request, scope }); await refresh().catch(() => {}); return result;
+    },
+    async revoke(args: unknown[]) {
+      if (args.length !== 1) throw new Error('撤销队列同意需要一个编号。');
+      const result = await deps.revoke(args[0]); await refresh().catch(() => {}); return result;
     },
   };
 }

@@ -1,11 +1,11 @@
 # TASK-018 — 设置成本资料与额度未知时的预算
 
 - handoff_contract: `1`
-- status: `IN_PROGRESS`
+- status: `BLOCKED`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-017[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `16`
+- current_attempt: `none`
 
 ## 业务结果
 
@@ -93,3 +93,7 @@ npm run build
 
 - expected_primary_files: `4`
 - exception_reason: `成本设置整份保存的原子接口迁移，核心锁内比较、后台参数校验、桥类型与界面提交读取基线必须同时接线，不能保留无基线覆盖入口。`
+
+## 由新任务接替（2026-11-30，ADR-005）
+
+切片复审都已通过，但成果只在原副本里，主仓没有成本页、专用桥和本地预算账本（见 [整合审查](../implementation/TASK-018-integration-audit.md)）。剩余工作按整合审查的两批不可分迁移拆成 TASK-055（成本资料页面与专用桥）和 TASK-056（本地预算双账本接线）。本任务标为 `BLOCKED`，不再派发；两个新任务通过后改为 `PASSED_WITH_NOTES`。

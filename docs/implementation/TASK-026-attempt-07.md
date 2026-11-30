@@ -1,0 +1,11 @@
+# TASK-026 attempt-07 实施报告
+- outcome: completed（离线终态证据保存切片）
+- handoff: checkpoint
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/autopilot-engine.ts、test/task-plan.test.ts
+- completed_scope: 仅stop核准且queued/running的己方job，done/failed登记与报告保持；固定owner前将核准jobs、真实done/failed或blocked、实际capture补丁、usage保存原attempt并汇总一次。停止失败/仍活动或补丁不可核不猜候选，attempt blocked保留job/usage。归属过滤不放宽。
+- remaining_gaps: pending start的合作AbortSignal到期窗口尚未验，授权终结/预算结算/并行公平与真实依赖未完成。
+- verification: actual done/failed/blocked+受影响foreign-stop 4/4 PASS4.854秒、四工程types/diff PASS，无纠偏。
+- active_findings: none
+- scope_or_baseline_notes: 自有Node实际写允许src/a.ts后退出0或17；禁止改动分支真实写副本docs/TASK_LIST，capture实际拒绝而非mock。job自然终态/exit和report原文保持；attempt jobs/usage11,2,3与总usage一致，blocked无patch；重复step字节不变/start1。默认无真实worker渠道启用，所有写入/提交为临时仓库，无认证模型网络收费/本仓提交部署。

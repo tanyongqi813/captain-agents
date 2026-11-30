@@ -1,0 +1,12 @@
+# Implementation Report — TASK-026 / attempt-11
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/offline-queue.ts, test/task-plan.test.ts
+- completed_scope: 显式offline_fixture与精确epoch引用不可逆撤销；原账本锁内revokedAt与校验，scope/input/fingerprint/预扣不变，冷重复只读；新预留/绑定/permit拒绝，历史receipt只读false。消费原engine permit失败路径，无新增停止机制。实际Node在下一step停己方移交owner，不等待30秒预算到线。
+- remaining_gaps: 真实用户授权入口/撤销桥、公平并行/资源冲突证明/正式依赖集成仍缺；已准入pending start不承诺瞬时取消，受原合作deadline约束；非整Task通过。
+- anchors_touched: Epoch/checked/reserveOfflineQueue/bindOfflineQueueRun/offlineQueuePermit/revokeOfflineQueueEpoch; 离线周期执行revoked与撤销冷竞争。
+- verification: planning PASS；新增撤销3/3 PASS2.545秒；受影响预留race/绑定cold/执行cold-budget/终态三项6/6 PASS9.943秒；四工程npm run typecheck和git diff --check PASS，latest_code_covered: yes。无纠偏。
+- active_findings: none
+- scope_or_baseline_notes: 启动前start0/job0；运行中start1/实际Node退出/owner无minutes误报/原execution与预扣保留；两个冷撤销者仅一revoked一replay，后续字节不变。撤销不退款/重建/解除全局串行，不新增网络/凭据权限。无真实模型收费/本仓提交部署。

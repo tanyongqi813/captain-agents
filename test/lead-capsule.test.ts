@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { compileLeadCapsules } from '../src/core/lead-capsule.ts';
+import { compileLeadCapsules, compileLeadChildTasks } from '../src/core/lead-capsule.ts';
 import type { LeadCapsuleInput } from '../src/core/lead-capsule.ts';
 import { LEAD_REVIEW_OPEN, LEAD_REVIEW_CLOSE, LEAD_CAPSULE_MAX } from '../src/core/lead-review.ts';
 import { CAPSULE_SECTIONS, TASK_SECTIONS, assembleHandoff, capsuleFingerprint, contractMetadata, sectionNames, sourceAnchors } from '../src/core/task-plan.ts';
@@ -53,6 +53,110 @@ function readyProjection(current: HandoffFiles, attempt: string, text: string): 
     specs: current.specs.map(s => s.rel.includes('TASK-040') ? { ...s, text: s.text.replace('- status: `IN_PROGRESS`', '- status: `READY`').replace('- current_attempt: `01`', `- current_attempt: \`${attempt}\``) } : s),
     capsules: [...current.capsules, { rel: `docs/execution/TASK-040/attempt-${attempt}.md`, text }] };
 }
+
+function childRequest() {
+  const request = input();
+  request.files.capsules[0].text = request.files.capsules[0].text.replace('- `src/core/lead-capsule.ts`\n- max_modified_files: `1`', '- `src/core/lead-capsule.ts`\n- `src/core/task-plan.ts`\n- max_modified_files: `2`');
+  request.replyText = model(request.files, 'split', { nodes: [
+    { id: 'one', title: '第一步', goal: '收窄编译', acceptance: '编译通过', deps: [] },
+    { id: 'two', title: '第二步', goal: '检查任务', acceptance: '检查通过', deps: ['one'] },
+  ] });
+  return request;
+}
+const childWrites = () => ({ one: ['src/core/lead-capsule.ts'], two: ['src/core/task-plan.ts'] });
+
+test('独立子任务：稳定子ID/01胶囊、映射依赖及只读父子关系，输入不变且不可派发', () => {
+  const request = childRequest(), before = structuredClone(request), result = compileLeadChildTasks(request, childWrites());
+  assert.deepEqual(request, before); assert.deepEqual(compileLeadChildTasks(request, childWrites()), result);
+  assert.equal(result.children.length, 2); assert.equal(result.parent.join, 'independent-review');
+  assert.equal(new Set(result.parent.children).size, 2); assert.notEqual(result.parent.children[0], request.taskId);
+  const [one, two] = result.children; assert.deepEqual(two.dependsOn, [one.taskId]);
+  for (const child of result.children) {
+    assert.match(child.taskId, /^TASK-[1-9]\d{5}$/); assert.equal(child.capsule.attempt, '01');
+    assert.equal(contractMetadata(child.spec.text).status, 'DRAFT'); assert.equal(contractMetadata(child.spec.text).current_attempt, '01');
+    assert.equal(contractMetadata(child.capsule.text).task_id, child.taskId);
+    assert.equal(contractMetadata(child.capsule.text).planning_source, child.spec.rel);
+    assert.match(child.spec.text, /父任务：TASK-040/);
+  }
+  const projection = { ...request.files, listText: result.listText, specs: [...request.files.specs.map(s => s.rel === result.parentSpec.rel ? result.parentSpec : s), ...result.children.map(c => c.spec)],
+    capsules: [...request.files.capsules, ...result.children.map(c => ({ rel: c.capsule.rel, text: c.capsule.text }))] };
+  const report = assembleHandoff(projection);
+  assert.deepEqual(report.diagnostics.filter(d => d.severity === 'error'), []);
+  assert.deepEqual(report.dispatchable, []);
+  assert.match(request.files.specs[1].text, /current_attempt: `01`/);
+});
+
+test('父子关系消费：真实assemble读取文档，子全通过只待独立复审且不改父状态', () => {
+  const request = childRequest(), result = compileLeadChildTasks(request, childWrites());
+  const projection: HandoffFiles = { ...request.files, listText: result.listText,
+    specs: [...request.files.specs.map(s => s.rel === result.parentSpec.rel ? result.parentSpec : s), ...result.children.map(c => c.spec)],
+    capsules: [...request.files.capsules, ...result.children.map(c => ({ rel: c.capsule.rel, text: c.capsule.text }))] };
+  const before = structuredClone(projection), initial = assembleHandoff(projection);
+  assert.deepEqual(initial.splitGroups, [{ parent: request.taskId, children: result.parent.children, state: 'waiting_children' }]);
+  assert.deepEqual(projection, before);
+  for (const child of result.children) {
+    projection.specs.find(s => s.rel === child.spec.rel)!.text = child.spec.text.replace('status: `DRAFT`', 'status: `PASSED`');
+    projection.listText = projection.listText!.replace(`| [${child.taskId}](tasks/${child.taskId}.md) | 拆分子任务 | DRAFT |`, `| [${child.taskId}](tasks/${child.taskId}.md) | 拆分子任务 | PASSED |`);
+  }
+  const report = assembleHandoff(projection);
+  assert.deepEqual(report.diagnostics.filter(d => d.severity === 'error'), []);
+  assert.equal(report.splitGroups![0].state, 'awaiting_review');
+  assert.equal(report.tasks.find(t => t.id === request.taskId)!.status, 'IN_PROGRESS');
+  assert.deepEqual(report.dispatchable, []);
+  assert.equal(assembleHandoff(files()).splitGroups, undefined);
+});
+
+test('父子关系消费：坏源、父自身、重复、依赖环、跨父及反向绑定损坏均阻止派发', () => {
+  const request = childRequest(), result = compileLeadChildTasks(request, childWrites());
+  const baseline: HandoffFiles = { ...request.files, listText: result.listText,
+    specs: [...request.files.specs.map(s => s.rel === result.parentSpec.rel ? result.parentSpec : s), ...result.children.map(c => c.spec)],
+    capsules: [...request.files.capsules, ...result.children.map(c => ({ rel: c.capsule.rel, text: c.capsule.text }))] };
+  const raw = contractMetadata(result.parentSpec.text).split_relation;
+  for (const mutate of [
+    (r: any) => { r.capsule = 'b'.repeat(64); },
+    (r: any) => { r.children[0].taskId = r.parent; },
+    (r: any) => { r.children[1].taskId = r.children[0].taskId; },
+    (r: any) => { r.children[0].dependsOn = [r.children[1].taskId]; },
+    (r: any) => { r.parent = 'TASK-001'; },
+  ]) {
+    const relation = JSON.parse(raw); mutate(relation);
+    const projected = structuredClone(baseline);
+    projected.specs.find(s => s.rel === result.parentSpec.rel)!.text = result.parentSpec.text.replace(raw, JSON.stringify(relation));
+    const report = assembleHandoff(projected);
+    assert.ok(report.diagnostics.some(d => d.code === 'SPLIT_RELATION_INVALID')); assert.deepEqual(report.dispatchable, []);
+  }
+  const orphan = structuredClone(baseline);
+  orphan.specs.find(s => s.rel === result.children[0].spec.rel)!.text = result.children[0].spec.text.replace('parent_task: `TASK-040`', 'parent_task: `TASK-001`');
+  assert.ok(assembleHandoff(orphan).diagnostics.some(d => d.code === 'SPLIT_RELATION_INVALID'));
+  const premature = structuredClone(baseline);
+  premature.specs.find(s => s.rel === result.parentSpec.rel)!.text = result.parentSpec.text.replace('status: `IN_PROGRESS`', 'status: `PASSED`');
+  premature.listText = premature.listText!.replace('| 编译 | IN_PROGRESS |', '| 编译 | PASSED |');
+  assert.ok(assembleHandoff(premature).diagnostics.some(d => d.code === 'SPLIT_RELATION_INVALID'));
+});
+
+test('独立子任务：环、ID碰撞、缺失或越界写集与相交写集整组拒绝', () => {
+  for (const writes of [{ one: ['src/core/lead-capsule.ts'] }, { one: ['outside.ts'], two: ['src/core/task-plan.ts'] },
+    { one: ['src/core/lead-capsule.ts'], two: ['src/core/lead-capsule.ts'] }]) {
+    const request = childRequest(), before = structuredClone(request);
+    assert.throws(() => compileLeadChildTasks(request, writes)); assert.deepEqual(request, before);
+  }
+  const cyclic = childRequest(); cyclic.replyText = model(cyclic.files, 'split', { nodes: [
+    { id: 'one', title: '一', goal: '一', acceptance: '一', deps: ['two'] }, { id: 'two', title: '二', goal: '二', acceptance: '二', deps: ['one'] },
+  ] });
+  assert.throws(() => compileLeadChildTasks(cyclic, childWrites()));
+  for (const alias of ['SRC/core/lead-capsule.ts', 'src/core']) {
+    const request = childRequest();
+    request.files.capsules[0].text = request.files.capsules[0].text.replace('- max_modified_files:', `- \`${alias}\`\n- max_modified_files:`);
+    request.replyText = model(request.files, 'split', { nodes: [
+      { id: 'one', title: '一', goal: '一', acceptance: '一', deps: [] }, { id: 'two', title: '二', goal: '二', acceptance: '二', deps: ['one'] },
+    ] });
+    assert.throws(() => compileLeadChildTasks(request, { one: ['src/core/lead-capsule.ts'], two: [alias] }), /写集/);
+  }
+  const collision = childRequest(), id = compileLeadChildTasks(collision, childWrites()).children[0].taskId;
+  collision.files.specs.push({ rel: `docs/tasks/${id}.md`, text: spec(id, 'DRAFT', 'none', 'none') });
+  collision.files.listText += `| [${id}](tasks/${id}.md) | 既有任务 | DRAFT | P1 | High | none | none |\n`;
+  assert.throws(() => compileLeadChildTasks(collision, childWrites()), /子任务ID/);
+});
 
 test('增量胶囊：correct 整份通过共享契约校验，不修改输入或自动移动规划指针', () => {
   const request = input(), before = structuredClone(request), result = compileLeadCapsules(request);

@@ -1,11 +1,11 @@
 # TASK-034 — 金额看管与达到上限独立停机
 
 - handoff_contract: `1`
-- status: `IN_PROGRESS`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-033[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `07`
+- current_attempt: `none`
 
 ## 业务结果
 
@@ -48,3 +48,7 @@
 
 - expected_primary_files: `3`
 - exception_reason: `none`
+
+## 整项收口（2026-11-30，ADR-005）
+
+分组停机、运行中降阈值、迟到费用与通知去重都有替身证据（核心 40/40）。整机休眠、Windows 停进程、原生通知挪到发布清单。 最新一轮复审已经通过，按 ADR-005 整项判为 `PASSED_WITH_NOTES`，不再为本任务开新轮。

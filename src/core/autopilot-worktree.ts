@@ -101,6 +101,7 @@ export async function captureAutopilotPatch(run: AutopilotRun, role: AutopilotRo
 // dispatch 内只接受角色，不接受路径。来源令牌、选择、起点与权限必须和当前闭环记录完全一致。
 export async function sharedAutopilotWorktree(input: { run: string; token: string }, role: AutopilotRole, who: string[], ro: boolean, project: string, base: string, network: boolean) {
   const run = await readAutopilot(input.run);
+  if(run.splitExecution?.phase==='children'){const {assertSplitWorktree}=await import('./split-execution.ts');return assertSplitWorktree(run,input.token,role,who,ro,project,base,network);}
   if (!run.flow || run.action?.token !== input.token || !['executing', 'reviewing', 'recovering'].includes(run.state)
     || run.project !== project || run.base !== base || network && !run.network || who.length !== 1
     || role === 'reviewer' && (run.action.phase !== 'review' || !ro || who[0] !== run.flow.reviewer)

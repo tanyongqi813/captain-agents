@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { context, until, killLeftover } from './helpers.ts';
+import { context, declareDeepseekHigh, until, killLeftover } from './helpers.ts';
 import { alive } from '../src/core/fsx.ts';
 import { isWindows, processSince } from '../src/core/platform.ts';
 import { readJob } from '../src/core/job.ts';
@@ -22,6 +22,7 @@ const TEST_KEYS = ['XA_TEST_MODE', 'XA_TEST_REVIEW', 'XA_TEST_FREEZE'] as const;
 
 async function setup(t: TestContext) {
   const c = await context(t);
+  await declareDeepseekHigh(c.home);
   const saved = new Map<string, string | undefined>([...ENV_KEYS, ...TEST_KEYS].map(key => [key, process.env[key]]));
   for (const key of ENV_KEYS) {
     const value = c.env[key];
@@ -369,7 +370,7 @@ describe('推进引擎', { concurrency: 1 }, () => {
 
 test('不设限通过 team-engine 派出 95% 的选手，无需 force', async t => {
   const c = await setup(t), at = new Date().toISOString();
-  await writeFile(join(c.home, 'config.json'), JSON.stringify({ limits: { maxRunning: 12, quotaStop: null } }));
+  await writeSettings({ limits: { maxRunning: 12, quotaStop: null } });
   await mkdir(join(c.home, 'cache'), { recursive: true });
   await writeFile(join(c.home, 'cache/quota.json'), JSON.stringify({ queriedAt: at, providers: [
     { name: 'Grok', icon: 'grok', plan: null, at, bars: [{ label: '本期额度', used: 95, reset: null }] },

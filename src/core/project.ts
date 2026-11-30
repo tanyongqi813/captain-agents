@@ -16,6 +16,7 @@ import type { Budget } from './budget.ts';
 // check：最近一次接入体检；baseline：完整体检时在干净副本里跑出的验收底子。
 // budget：执行预算（停滞/宽限/单次总上限分钟），缺省 20/5/120；旧登记没有这一字段。
 export type Project = { name: string; label?: string; repo: string; worktreeRoot: string; setup: string[]; verify: string[]; denyReadExtra: string[]; rules?: string;
+  autoPublishCorrections?: boolean;
   check?: ProjectCheck; baseline?: { at: string; ok: boolean; steps: VerifyStep[] }; budget?: Budget; verifyTimeoutMinutes?: number };
 export function relativePath(path: string) {
   if (!path || isAbsolute(path) || path.split(/[\\/]/).includes('..') || path === '.') throw new Error(`路径必须在仓库内且不能包含 ..：${path}。请填写相对路径。`);
@@ -27,6 +28,26 @@ export async function loadProject(name: string): Promise<Project> {
 }
 export async function listProjects() {
   return Promise.all((await readdir(paths().projects)).filter(n => n.endsWith('.json')).sort().map(n => loadProject(n.slice(0, -5))));
+}
+export async function setProjectCorrectionPublication(name: string, enabled: boolean) {
+  return withLock(paths().projects, async () => {
+    const file = join(paths().projects, `${safeName(name)}.json`);
+    const current = await readJson<Project>(file);
+    await writeJson(file, { ...current, autoPublishCorrections: enabled });
+  });
+}
+
+export async function assertProjectCorrectionPermission(name: string, repo: string) {
+  const project = await loadProject(name);
+  if (project.autoPublishCorrections !== true || !samePath(await realpath(project.repo), await realpath(repo)))
+    throw new Error('项目未授权自动发布修正，或登记路径已变化。');
+}
+
+export async function withProjectCorrectionPermission<T>(name: string, repo: string, fn: () => Promise<T>): Promise<T> {
+  return withLock(paths().projects, async () => {
+    await assertProjectCorrectionPermission(name, repo);
+    return fn();
+  });
 }
 // 这件活实际生效的执行预算：登记里写了就校验着读（不合法抛中文错误，派活前据此拒绝），
 // 旧登记没有这一字段按 20/5/120 缺省。预算只能来自这里（项目登记/主人策略），题目、选手报告、环境变量都放宽不了。

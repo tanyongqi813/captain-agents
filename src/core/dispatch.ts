@@ -27,6 +27,7 @@ import { readChat } from './chat.ts';
 import { assertDeepseekAvailable, assertDeepseekReasoning, deepseekBudgetForGroup, deepseekModelPrice } from './deepseek-settings.ts';
 import { sharedAutopilotWorktree } from './autopilot-worktree.ts';
 import { capsuleFingerprint } from './task-plan.ts';
+import { readPlanningSnapshot } from './planning-snapshot.ts';
 import { readDeepseekCatalog } from './deepseek-models.ts';
 import { reserveMoney, observeMoney } from './money-budget.ts';
 import { readDeepseekRuntimeSettings } from './settings.ts';
@@ -34,21 +35,46 @@ import { deepseekCredentialVersion } from './deepseek-credentials.ts';
 
 // team：小队派的队员（docs/design-team.md），记进任务记录，看板据此画进小队卡。
 // plan：从项目任务规划派发的追溯元数据（docs/tasks/TASK-006.md），由规划派发入口下发，写进任务记录。
-export type RunOptions = { who: string[]; project?: string; base?: string; kind?: string; title?: string; summary?: string; ro?: boolean; force?: boolean; dirtyOk?: boolean; real?: boolean | string; team?: { id: string; role: 'writer' | 'reviewer' }; worktree?: string; chat?: { id: string }; plan?: { taskId: string; spec: string }; autopilot?: { run: string; token: string }; autopilotRole?: 'writer' | 'reviewer';
+export type RunOptions = { expectedNetwork?: boolean; who: string[]; project?: string; base?: string; kind?: string; title?: string; summary?: string; ro?: boolean; force?: boolean; dirtyOk?: boolean; dirtyAllow?: string[]; real?: boolean | string; team?: { id: string; role: 'writer' | 'reviewer' }; worktree?: string; chat?: { id: string }; plan?: { taskId: string; spec: string }; autopilot?: { run: string; token: string }; autopilotRole?: 'writer' | 'reviewer';
+  verifiedPlanningState?: () => Promise<string[]>;
   // 规划派发专用（TASK-025）：派发正文来自这一轮的 Execution Capsule，起点必须已经包含同一份原文和它明列的源码锚点。
-  capsule?: { rel: string; fingerprint: string; anchors?: string[] }; moneyGroup?: string };
+  // snapshot（ADR-004，TASK-028 F-03）：显式携带且校验通过的不可变规划快照引用可以代替“Capsule 已进入 Git base”；
+  // 不带引用时完全保留旧的 Git 起点校验。
+  capsule?: { rel: string; fingerprint: string; anchors?: string[]; snapshot?: { digest: string; transaction: string } }; moneyGroup?: string };
+// 只给受控调用方：权威重读时可以忽略这些规范相对路径。不是主人能在命令行打开的开关。
+const DIRTY_ALLOW_MAX = 8;
+function canonicalRepoPath(path: string): boolean {
+  if (!path || [...path].length > 4096 || path.startsWith('/') || /^[A-Za-z]:/.test(path) || path.includes('\\') || path.includes('\0')) return false;
+  return path.split('/').every(part => part.length > 0 && part !== '.' && part !== '..');
+}
+function dirtyAllowList(value: string[] | undefined): Set<string> {
+  if (value === undefined) return new Set();
+  if (!Array.isArray(value) || value.length > DIRTY_ALLOW_MAX) throw new Error('未提交文件白名单不合法。');
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string' || !canonicalRepoPath(item) || seen.has(item)) throw new Error(`未提交文件白名单里的路径不合法：${typeof item === 'string' ? item : ''}`);
+    seen.add(item);
+  }
+  return seen;
+}
 
 // 规划派发要求起点自带这一轮的 Execution Capsule 原文：主工作区没提交的规划文件不会进入新副本，
 // 起点里没有或和工作区这一份对不上就在注册任务、开副本、启动选手之前拒绝，并把两边的提交说清楚。
 // 起点还得有 Capsule 明列的每一个源码锚点文件：缺哪个就报哪个，不猜替代文件、不降级成警告。
-export async function assertCapsuleInStart(repo: string, base: string, capsule: { rel: string; fingerprint: string; anchors?: string[] }): Promise<void> {
+export async function assertCapsuleInStart(repo: string, base: string, capsule: { rel: string; fingerprint: string; anchors?: string[]; snapshot?: { digest: string; transaction: string } }): Promise<void> {
   const short = (sha: string) => (sha ? sha.slice(0, 7) : '未知');
   const head = (await git(repo, ['rev-parse', 'HEAD'])).trim();
   let text: string;
-  try {
-    text = await git(repo, ['show', `${base}:${capsule.rel}`]);
-  } catch {
-    throw new Error(`所选起点 ${short(base)} 里没有 ${capsule.rel}：主工作区（HEAD ${short(head)}）这份执行说明还没提交，选手的副本看不到它。先把它提交（或用 --base 指向包含它的提交）再派活。`);
+  if (capsule.snapshot) {
+    // 显式快照引用：从平台状态目录重读并核对项目实址、起点、事务和内容摘要，不要求 Capsule 进入项目 Git。
+    text = (await readPlanningSnapshot({ project: await realpath(repo), base, transaction: capsule.snapshot.transaction,
+      rel: capsule.rel, digest: capsule.snapshot.digest })).text;
+  } else {
+    try {
+      text = await git(repo, ['show', `${base}:${capsule.rel}`]);
+    } catch {
+      throw new Error(`所选起点 ${short(base)} 里没有 ${capsule.rel}：主工作区（HEAD ${short(head)}）这份执行说明还没提交，选手的副本看不到它。先把它提交（或用 --base 指向包含它的提交）再派活。`);
+    }
   }
   if (capsuleFingerprint(text) !== capsule.fingerprint) {
     throw new Error(`所选起点 ${short(base)} 里的 ${capsule.rel} 和主工作区（HEAD ${short(head)}）这一份内容对不上：起点不是同一版执行说明。把当前这份提交到起点分支，或用 --base 指向包含它的提交，再派活。`);
@@ -84,6 +110,7 @@ export async function dispatch(file: string, options: RunOptions, start: typeof 
   if ([...summary].length > 200 || /[\u0000-\u001f\u007f-\u009f]/u.test(options.summary!)) throw new Error('--summary 请写 1–200 字，不能含控制字符。');
   if (!options.who.length) throw new Error('还没选择选手，请加上 --who codex:xhigh（可以重复）。');
   const { workers, archivedProjects, limits, networkAllowed, deepseek: configuredDeepseek } = await readSettings();
+  if (options.expectedNetwork !== undefined && (typeof options.expectedNetwork !== 'boolean' || options.expectedNetwork !== networkAllowed)) throw new Error('联网设置已变化，未按旧运行授权启动任务。');
   const chosen = options.who.map(selection);
   const deepseek = chosen.some(s => vendorOf(s.who) === 'deepseek') ? await readDeepseekRuntimeSettings() : configuredDeepseek;
   const moneyGroup = options.moneyGroup ?? (chosen.some(s => vendorOf(s.who) === 'deepseek') ? deepseek.budgetGroup : undefined) ?? 'default';
@@ -118,8 +145,16 @@ export async function dispatch(file: string, options: RunOptions, start: typeof 
   const network = networkAllowed;
   await worktreePath(project, 'check'); // 先做副本目录的安全检查（比如拒绝借符号链接开到仓库外），别被下面的提示盖住
   // 主目录有没提交的改动时先拦下：选手的副本看不到它们，常见于负责人自己写了一半的骨架还没提交。
-  const dirty = await uncommitted(project);
-  if (dirty.length && !options.dirtyOk) {
+  // dirtyOk 仍是旧入口的总开关。dirtyAllow 只在权威重读结果上逐项忽略，其他脏文件照旧拒绝。
+  const allow = dirtyAllowList(options.dirtyAllow);
+  const platformState = dirtyAllowList(await options.verifiedPlanningState?.());
+  const found = await uncommitted(project);
+  if (options.verifiedPlanningState) {
+    const currentState = dirtyAllowList(await options.verifiedPlanningState());
+    if ([...platformState].some(path => !currentState.has(path)) || currentState.size !== platformState.size) throw new Error('平台状态已变化，未派发。');
+  }
+  const dirty = options.dirtyOk ? [] : found.filter(path => !allow.has(path.replaceAll('\\', '/')) && !platformState.has(path.replaceAll('\\', '/')));
+  if (dirty.length) {
     const shown = dirty.slice(0, 5).join('、') + (dirty.length > 5 ? ` 等 ${dirty.length} 个` : '');
     throw new Error(`主目录有 ${dirty.length} 个文件没提交（${shown}），选手的副本看不到这些改动。先把要给选手的东西提交（比如骨架和共同约定，提交到分支并用 --base 指向它）；确认这些改动和这件活无关，再加 --dirty-ok 派活。`);
   }

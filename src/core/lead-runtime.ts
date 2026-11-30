@@ -3,8 +3,9 @@ import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { buildLeadReviewPacket, parseLeadReview, LEAD_REVIEW_OPEN, LEAD_REVIEW_CLOSE } from './lead-review.ts';
 import type { LeadReviewReply } from './lead-review.ts';
-import { compileLeadCapsules } from './lead-capsule.ts';
-import type { LeadCapsuleCompilation } from './lead-capsule.ts';
+import { compileLeadCapsules, publishLeadCorrection, replayLeadCorrection } from './lead-capsule.ts';
+import type { OfflinePublication } from './lead-capsule.ts';
+import type { LeadCapsuleInput, LeadCapsuleCompilation } from './lead-capsule.ts';
 import { capsuleFingerprint, contractMetadata, loadHandoffFiles, sourceAnchors } from './task-plan.ts';
 import type { DispatchCapsule } from './task-plan.ts';
 import type { AutopilotAction, AutopilotRun, AutopilotReview } from './autopilot.ts';
@@ -15,9 +16,12 @@ import { samePath } from './platform.ts';
 import { hasCode } from './fsx.ts';
 import { readJob } from './job.ts';
 import { jobDir } from './paths.ts';
-import { assertAutopilotWorktree } from './autopilot-worktree.ts';
+import { assertAutopilotWorktree, captureAutopilotPatch } from './autopilot-worktree.ts';
 import { git } from './worktree.ts';
+import { withLock } from './fsx.ts';
+import { actionLockDir, advance, canContinue, dispatchBudget, isEndedState, newToken, readAutopilot, updateAutopilot } from './autopilot.ts';
 
+export type LeadCorrectionPublisher = (run: AutopilotRun, input: Omit<LeadCapsuleInput, 'files'>, owner: NonNullable<OfflinePublication['owner']>) => Promise<LeadCapsuleCompilation>;
 export type LeadDecision = { token: string; node: string; at: string; jobs: string[]; reply: LeadReviewReply; compilation?: LeadCapsuleCompilation };
 export type LeadRuntime = { version: 1; authority: string; origin: DispatchCapsule; decisions: LeadDecision[] };
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -25,6 +29,16 @@ const keys = (v: unknown, allowed: readonly string[]) => object(v) && Object.key
 const hash = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]/.test(v);
 const fail = (): never => { throw new Error('负责人运行记录或制品绑定不合法，未继续执行。'); };
+export function currentLeadCapsule(lead: LeadRuntime): DispatchCapsule {
+  let current = lead.origin;
+  for (const decision of lead.decisions) if (decision.reply.action === 'correct' && decision.compilation?.capsules.length === 1) {
+    const artifact = decision.compilation.capsules[0];
+    current = { taskId: current.taskId, attempt: artifact.attempt, rel: artifact.rel, text: artifact.text,
+      fingerprint: artifact.fingerprint, anchors: sourceAnchors(artifact.text) };
+  }
+  return current;
+}
+export const leadContinueMarker = (capsule: DispatchCapsule) => `续接已发布修复胶囊 ${capsule.fingerprint}`;
 export function trustedLead(who: string): boolean {
   try { return vendorOf(selection(who).who) === 'codex'; } catch { return false; }
 }
@@ -60,7 +74,8 @@ function checkCompilation(compilation: LeadCapsuleCompilation, reply: LeadReview
       budget: { minutesLeft: 0, attemptsLeft: 0, nodesLeft: 0, usageTokensLeft: null } });
     for (const s of IMMUTABLE) if (body(c.text, s) !== body(origin.text, s)) return fail();
     const header = contractMetadata(c.text.split(/^##\s/m, 1)[0]), original = contractMetadata(origin.text.split(/^##\s/m, 1)[0]);
-    if (!isDeepStrictEqual(header, { ...original, attempt, dispatch_state: 'READY', revision_reason: 'changes_requested' })) return fail();
+    const state = reply.action === 'correct' && header.dispatch_state === 'CLAIMED' ? 'CLAIMED' : 'READY';
+    if (!isDeepStrictEqual(header, { ...original, attempt, dispatch_state: state, revision_reason: 'changes_requested' })) return fail();
     const ids = [...body(c.text, 'Active findings').matchAll(/^- `(F-\d+)`\s*$/gm)].map(m => m[1]);
     if (!isDeepStrictEqual(ids, compilation.findingIds)) return fail();
     const goal = reply.action === 'correct' ? reply.proposal.goal : expectedNode!.goal;
@@ -85,7 +100,7 @@ export function assertLeadRuntime(value: unknown, context: { taskId: string; rev
     || v.decisions.length > context.reviews.length) return fail();
   buildLeadReviewPacket({ event: 'completed', capsule: v.origin, candidate: '0'.repeat(64), report: null, diffSummary: null, activity: null,
     verification: null, budget: { minutesLeft: 0, attemptsLeft: 0, nodesLeft: 0, usageTokensLeft: null } });
-  const tokens = new Set<string>();
+  const tokens = new Set<string>(); let current = v.origin;
   for (const d of v.decisions) {
     if (!keys(d, ['token', 'node', 'at', 'jobs', 'reply', 'compilation']) || !text(d.token, 200) || tokens.has(d.token)
       || !text(d.node, 200) || typeof d.at !== 'string' || !Number.isFinite(Date.parse(d.at)) || !Array.isArray(d.jobs) || !d.jobs.length
@@ -93,13 +108,17 @@ export function assertLeadRuntime(value: unknown, context: { taskId: string; rev
     tokens.add(d.token);
     const entry = context.reviews.find(r => r.token === d.token);
     if (!entry || entry.node !== d.node || !isDeepStrictEqual(entry.jobs, d.jobs) || !hash(entry.candidate)) return fail();
-    const parsed = parseLeadReview(wire(d.reply), { candidate: entry.candidate, capsule: v.origin.fingerprint });
+    const parsed = parseLeadReview(wire(d.reply), { candidate: entry.candidate, capsule: current.fingerprint });
     if (!parsed.ok || !isDeepStrictEqual(parsed.reply, d.reply)) return fail();
     if (entry.verdict !== (d.reply.action === 'accept' ? 'pass' : ['correct', 'split'].includes(d.reply.action) ? 'changes' : 'unclear')) return fail();
     if (d.reply.action === 'correct' || d.reply.action === 'split') {
       if (!d.compilation) return fail();
-      checkCompilation(d.compilation, d.reply, v.origin);
+      checkCompilation(d.compilation, d.reply, current);
       if (d.compilation.findingIds[0] !== `F-${String(context.reviews.indexOf(entry) + 1).padStart(2, '0')}`) return fail();
+      if (d.reply.action === 'correct' && d.compilation.capsules.length === 1) {
+        const artifact = d.compilation.capsules[0]; current = { taskId: v.origin.taskId, attempt: artifact.attempt, rel: artifact.rel,
+          text: artifact.text, fingerprint: artifact.fingerprint, anchors: sourceAnchors(artifact.text) };
+      }
     } else if (d.compilation !== undefined) return fail();
   }
   if (context.reviews.some(r => r.verdict !== undefined && !tokens.has(r.token))) return fail();
@@ -110,9 +129,27 @@ export function makeLeadRuntime(origin: DispatchCapsule, authority: string): Lea
 }
 export async function assertLeadOrigin(run: AutopilotRun) {
   const lead = run.flow?.lead; if (!lead) return fail();
+  const expected = currentLeadCapsule(lead);
+  if (contractMetadata(expected.text).dispatch_state === 'CLAIMED') {
+    const { findProject } = await import('./project.ts');
+    const { projectClaimLease } = await import('./planning-transaction.ts');
+    const project = await findProject(run.project), files = await loadHandoffFiles(run.repo);
+    const actual = files.capsules.find(c=>c.rel===expected.rel);
+    const spec = files.specs.find(s=>s.rel===`docs/tasks/${run.taskId}.md`);
+    const { parseTaskList } = await import('./task-plan.ts');
+    const row = parseTaskList(files.listText ?? '').find(r=>r.id===run.taskId);
+    const decision = [...lead.decisions].reverse().find(d=>d.reply.action==='correct');
+    const attempt = run.attempts.at(-1);
+    if (!samePath(project.repo,run.repo) || actual?.text !== expected.text || !spec || !decision || !attempt
+      || contractMetadata(spec.text).current_attempt !== expected.attempt || contractMetadata(spec.text).status !== 'IN_PROGRESS'
+      || row?.attempt !== expected.attempt || row.status !== 'IN_PROGRESS'
+      || !await projectClaimLease(run,{token:attempt.token,node:attempt.node,attempt:attempt.attempt,at:attempt.at,phase:'execute',
+        planning:{review:decision.token,candidate:decision.reply.binding.candidate,capsule:expected.fingerprint,stage:'started'}},'read')) return fail();
+    return expected;
+  }
   const current = await readyTask(run.project, run.taskId);
-  if (!samePath(current.project.repo, run.repo) || current.capsule.rel !== lead.origin.rel
-    || current.capsule.fingerprint !== lead.origin.fingerprint) throw new Error('负责人运行的原胶囊或项目已改变，请主人核对后重新派发。');
+  if (!samePath(current.project.repo, run.repo) || current.capsule.rel !== expected.rel
+    || current.capsule.fingerprint !== expected.fingerprint) throw new Error('负责人运行的当前胶囊或项目已改变，请主人核对后重新派发。');
   return current.capsule;
 }
 async function optionalReport(id: string): Promise<string | null> {
@@ -132,7 +169,7 @@ export async function leadPacket(run: AutopilotRun): Promise<string> {
   const verify = run.flow!.verification;
   const event = verify && !verify.ok ? 'verify_failed' : job.termination ? 'interrupted' : job.state === 'done' ? 'completed' : 'failed';
   const usage = run.usage ? run.usage.read + run.usage.out : null;
-  return buildLeadReviewPacket({ event, capsule: lead.origin, candidate: candidate.hash,
+  return buildLeadReviewPacket({ event, capsule: currentLeadCapsule(lead), candidate: candidate.hash,
     report: await optionalReport(job.id), diffSummary: `${diff}\n未跟踪文件：\n${untracked || '无'}`,
     activity: job.activity ? job.activity.slice(-12).map(a => `${a.kind}: ${a.text}`).join('\n') : null,
     verification: verify ? { ok: verify.ok, summary: verify.steps.map(s => s.summary).join('\n') } : null,
@@ -141,18 +178,108 @@ export async function leadPacket(run: AutopilotRun): Promise<string> {
       nodesLeft: Math.max(0, run.policy.nodes - run.nodeCount), usageTokensLeft: run.usageLimit === undefined || usage === null ? null : Math.max(0, run.usageLimit - usage) },
     redact: { repo: run.repo, worktree: writer.worktree } }).text;
 }
-export async function makeLeadDecision(run: AutopilotRun, action: AutopilotAction, report: string, jobs: string[]): Promise<LeadDecision> {
-  await assertLeadOrigin(run);
+export async function makeLeadDecision(run: AutopilotRun, action: AutopilotAction, report: string, jobs: string[],
+  offline?: OfflinePublication, publisher?: LeadCorrectionPublisher): Promise<LeadDecision> {
+  if (!offline && !publisher) await assertLeadOrigin(run);
   const lead = run.flow!.lead!, candidate = run.flow!.candidate;
   if (!candidate || run.action?.token !== action.token || action.phase !== 'review') return fail();
   const writer = await assertAutopilotWorktree(run, 'writer');
-  const parsed = parseLeadReview(report, { candidate: candidate.hash, capsule: lead.origin.fingerprint }, { repo: run.repo, worktree: writer.worktree });
+  const origin = currentLeadCapsule(lead);
+  const parsed = parseLeadReview(report, { candidate: candidate.hash, capsule: origin.fingerprint }, { repo: run.repo, worktree: writer.worktree });
   if (!parsed.ok) throw new Error('负责人回包无效或版本过期，未接受成果。');
+  if (offline && parsed.reply.action !== 'correct') return fail();
   const decision: LeadDecision = { token: action.token, node: action.node, at: new Date().toISOString(), jobs: [...jobs], reply: parsed.reply };
-  if (parsed.reply.action === 'correct' || parsed.reply.action === 'split') {
+  if (parsed.reply.action === 'correct') {
+    const input = { taskId: run.taskId, currentAttempt: origin.attempt,
+      candidate: candidate.hash, replyText: wire(parsed.reply), findingIds: [`F-${String(run.flow!.reviews.length).padStart(2, '0')}`] };
+    const options: OfflinePublication | undefined = offline && { ...offline, owner: {
+      run: run.id, token: action.token, node: action.node, attempt: action.attempt, origin: origin.fingerprint } };
+    if (options) {
+      decision.compilation = await replayLeadCorrection(run.repo, input, options) ?? undefined;
+      if (decision.compilation && decision.compilation.source.capsule !== origin.fingerprint) return fail();
+      if (!decision.compilation) await assertLeadOrigin(run);
+    }
+    decision.compilation ??= publisher
+      ? await publisher(structuredClone(run), structuredClone(input), {run:run.id,token:action.token,node:action.node,attempt:action.attempt,origin:origin.fingerprint})
+      : await publishLeadCorrection(run.repo, input, options);
+  } else if (parsed.reply.action === 'split') {
+    if (offline) return fail();
     const files = await loadHandoffFiles(run.repo);
-    decision.compilation = compileLeadCapsules({ files, taskId: run.taskId, currentAttempt: lead.origin.attempt,
+    decision.compilation = compileLeadCapsules({ files, taskId: run.taskId, currentAttempt: origin.attempt,
       candidate: candidate.hash, replyText: wire(parsed.reply), findingIds: [`F-${String(run.flow!.reviews.length).padStart(2, '0')}`] });
   }
   return decision;
+}
+
+// 显式离线消费者：动作锁保护发布→保存窗口；未具备启动租约/基准时只保存并停在负责人检查点。
+// 不供生产flow自动调用，不把可恢复收据当作启动许可。
+export async function consumeOfflineLeadCorrection(id: string, token: string, report: string,
+  options: OfflinePublication & { prepareStart?: boolean }): Promise<LeadDecision> {
+  if (options?.mode !== 'offline_fixture') return fail();
+  return withLock(actionLockDir(id), () => consumeOfflineLeadCorrectionLocked(id, token, report, options));
+}
+// 内部flow适配器入口：调用方必须持有同run的actionLock；不再次取锁，也不绕过run/token/制品校验。
+export async function consumeOfflineLeadCorrectionLocked(id: string, token: string, report: string,
+  options: OfflinePublication & { prepareStart?: boolean }): Promise<LeadDecision> {
+  if (options?.mode !== 'offline_fixture') return fail();
+  return consumeLeadCorrectionCore(id,token,report,options,options);
+}
+// 正常flow调用方持action锁；发布服务必须显式提供，默认没有真实发布授权。
+export async function consumeLeadCorrectionLocked(id: string, token: string, report: string, publisher: LeadCorrectionPublisher): Promise<LeadDecision> {
+  if (typeof publisher !== 'function') return fail();
+  return consumeLeadCorrectionCore(id,token,report,{prepareStart:true},undefined,publisher);
+}
+async function consumeLeadCorrectionCore(id:string,token:string,report:string,options:{prepareStart?:boolean},offline?:OfflinePublication,publisher?:LeadCorrectionPublisher):Promise<LeadDecision>{
+    const run = await readAutopilot(id), lead = run.flow?.lead;
+    if (!lead) return fail();
+    const prior = lead.decisions.find(d => d.token === token);
+    if (prior) {
+      const parsed = parseLeadReview(report, prior.reply.binding);
+      if (!parsed.ok || !isDeepStrictEqual(parsed.reply, prior.reply) || prior.reply.action !== 'correct') return fail();
+      return prior;
+    }
+    const action = run.action, candidate = run.flow?.candidate;
+    if (isEndedState(run.state) || !action || action.token !== token || action.phase !== 'review' || !candidate
+      || candidate.node !== action.node || !action.jobs?.length) return fail();
+    const entry = run.flow!.reviews.find(r => r.token === token);
+    if (!entry || entry.node !== action.node || entry.candidate !== candidate.hash
+      || !isDeepStrictEqual(entry.jobs, action.jobs)) return fail();
+    for (const id of action.jobs) {
+      const job = await readJob(id);
+      if (job.autopilot?.run !== run.id || job.autopilot.token !== token || job.autopilotRole !== 'reviewer'
+        || job.state !== 'done') return fail();
+    }
+    if (await captureAutopilotPatch(run, 'writer') !== candidate.hash
+      || await captureAutopilotPatch(run, 'reviewer') !== candidate.hash) return fail();
+    const decision = await makeLeadDecision(run, action, report, action.jobs, offline, publisher);
+    if (decision.reply.action !== 'correct' || !decision.compilation) return fail();
+    // 历史收据只证明发布过。与后继发布共用项目锁，核对到保存期间不能被关闭/替换。
+    await withLock(join(run.repo, 'docs'), async () => {
+    const artifact = decision.compilation!.capsules[0];
+    const files = await loadHandoffFiles(run.repo);
+    const live = files.capsules.find(c => c.rel === artifact.rel);
+    if (!live || live.text !== artifact.text || contractMetadata(live.text).dispatch_state !== 'CLAIMED') return fail();
+    if (await captureAutopilotPatch(run, 'writer') !== candidate.hash
+      || await captureAutopilotPatch(run, 'reviewer') !== candidate.hash) return fail();
+    await updateAutopilot(id, current => {
+      if (isEndedState(current.state) || current.action?.token !== token || current.flow?.candidate?.hash !== candidate.hash
+        || !isDeepStrictEqual(current.action.jobs, action.jobs) || !isDeepStrictEqual(current.flow.lead, lead)) return fail();
+      const review = current.flow.reviews.find(r => r.token === token);
+      if (!review || !isDeepStrictEqual(review.jobs, action.jobs)) return fail();
+      review.verdict = 'changes'; current.flow.lead!.decisions.push(decision);
+      delete current.action;
+      if (options.prepareStart) {
+        if (dispatchBudget(current) || !canContinue(current, action.node)) return fail();
+        const node = current.nodes.find(n => n.id === action.node)!;
+        const artifact = decision.compilation!.capsules[0], at = new Date().toISOString();
+        const next: AutopilotAction = { token: newToken(), node: action.node, attempt: node.attempts + 1, at,
+          phase: 'execute', mode: 'continue', prompt: leadContinueMarker({ ...artifact, taskId: current.taskId, anchors: [] }),
+          planning: { review: token, candidate: candidate.hash, capsule: artifact.fingerprint, stage: 'prepared' } };
+        current.action = next; current.state = 'executing'; delete current.flow.candidate;
+        node.continues++; node.attempts++; node.state = 'running'; current.attemptCount++;
+        current.attempts.push({ node: next.node, attempt: next.attempt, token: next.token, at });
+      } else advance(current, { kind: 'owner', code: 'owner_requested', note: '离线修正规划与决定已保存；启动租约及执行基准未就绪，未启动新任务。' });
+    });
+    });
+    return decision;
 }

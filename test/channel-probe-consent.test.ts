@@ -18,8 +18,13 @@ test('无审批/错误动作/身份变更零启动，过期与回退拒绝', asy
   await assert.rejects(runApprovedChannelProbe(dir, null, input(), manual, run));
   const token = await issueProbeApproval(dir, input(), manual, 1000);
   await assert.rejects(runApprovedChannelProbe(dir, token, { ...input(), model: 'other' }, manual, run, 1001));
-  await assert.rejects(runApprovedChannelProbe(dir, token, input(), manual, run, 999));
   await assert.rejects(runApprovedChannelProbe(dir, token, input(), manual, run, 301000));
+  assert.equal(calls, 0);
+});
+test('比签发时间早 1ms 的手动调用拒绝且零启动', async t => {
+  const dir = await store(t), token = await issueProbeApproval(dir, input(), manual, 1000); let calls = 0;
+  const run: typeof runChannelProbe = async () => { calls++; throw new Error('不得执行'); };
+  await assert.rejects(runApprovedChannelProbe(dir, token, input(), manual, run, 999));
   assert.equal(calls, 0);
 });
 test('并发只消费一次，执行失败仍不重试，磁盘不存命令/token', async t => {

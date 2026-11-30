@@ -119,6 +119,9 @@ export const connectFixture = (): ConnectStatus[] => [
   { ai: 'dsh', name: 'DeepSeek Harness', state: 'off', note: '会写进 ~/.dsh/AGENTS.md 末尾（它跑 xagents 时要你点批准）', files: ['~/.dsh/AGENTS.md'] },
 ];
 export const fixtureBridge = (extra: Partial<XaBridge> = {}): XaBridge => ({
+  queueConsentRead: vi.fn(async () => ({ enabled: false as const, activation: 'blocked' as const, records: [] })),
+  queueConsentRecord: vi.fn(async () => { throw new Error('队列同意测试未配置。'); }),
+  queueConsentRevoke: vi.fn(async () => { throw new Error('队列同意撤销测试未配置。'); }),
   feishuStatus: vi.fn(async () => ({ connected: false, protected: true, pending: 0, lastSuccess: null, deliveryIssue: null })),
   feishuConnect: vi.fn(async () => ({ connected: true, protected: true, pending: 0, lastSuccess: null, deliveryIssue: null })),
   feishuTest: vi.fn(async () => ({ connected: true, protected: true, pending: 0, lastSuccess: null, deliveryIssue: null })),

@@ -25,7 +25,7 @@ import { jobActions, quotaRefreshHandler, quotaRefresher, settingsActions, teamA
 import { noticeTitle, notificationTracker } from './notifications.ts';
 import type { Notice } from './notifications.ts';
 import { feishuCredentialStore, feishuNotificationScheduler } from './feishu-notifications.ts';
-import { autopilotActions } from './autopilot-bridge.ts';
+import { autopilotActions, queueConsentActions } from './autopilot-bridge.ts';
 import { feishuActions } from './feishu-bridge.ts';
 import { createTray } from './tray.ts';
 import { readIcon } from './icons.ts';
@@ -251,6 +251,10 @@ else {
     ipcMain.handle(channels.feishuConnect, (event, ...args: unknown[]) => { guard(event); return feishu.connect(args); });
     ipcMain.handle(channels.feishuTest, (event, ...args: unknown[]) => { guard(event); return feishu.test(args); });
     ipcMain.handle(channels.feishuDisconnect, (event, ...args: unknown[]) => { guard(event); return feishu.disconnect(args); });
+    const queueConsents = queueConsentActions(async () => publish(await readDesktopView()));
+    ipcMain.handle(channels.queueConsentRead, (event, ...args: unknown[]) => { guard(event); return queueConsents.read(args); });
+    ipcMain.handle(channels.queueConsentRecord, (event, ...args: unknown[]) => { guard(event); return queueConsents.record(args); });
+    ipcMain.handle(channels.queueConsentRevoke, (event, ...args: unknown[]) => { guard(event); return queueConsents.revoke(args); });
     const autopilots = autopilotActions(async () => publish(await readDesktopView()));
     ipcMain.handle(channels.autopilotStart, (event, ...args: unknown[]) => { guard(event); return autopilots.start(args); });
     ipcMain.handle(channels.autopilotStop, (event, ...args: unknown[]) => { guard(event); return autopilots.stop(args); });

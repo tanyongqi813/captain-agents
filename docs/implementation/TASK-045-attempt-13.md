@@ -1,0 +1,11 @@
+# TASK-045 attempt-13 实施报告
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/autopilot.ts、src/core/autopilot-engine.ts、test/lead-runtime.test.ts
+- completed_scope: F09持久sessionRefusal精确字段与prior唯一job/fallback/notStarted/无resume约束；旧无证明prepared fallback仍拒绝。生产者仅在12同请求明确未启动拒绝后写证明；复用原lease/refused与一次fallback，下一步不再次尝试同session。
+- verification: planning PASS；正常unavailable完整链1/1 PASS4.647秒，含缺证明/错job/false未启动/resume并存四解析负例；四工程types/diff PASS，无纠偏。12三错误回包生产未变通过证据保持，不重测。
+- active_findings: F-09 resolved
+- remaining_gaps: 真实供应商对session_unavailable的可靠分类/配置适配器、028 F03执行基准与正式启用未过；不从日志猜分类。
+- scope_or_baseline_notes: 12失败历史保留，13按白名单外必要类型迁移建立delta，不放宽原保护或重跑长会话。原会话尝试明确未启动不产生job，新worker实际收新全文并修改候选，独立accept及验收completed/claim ended/HEAD不变，次数2不退款；无真实网络模型凭据收费/安装部署/提交push。

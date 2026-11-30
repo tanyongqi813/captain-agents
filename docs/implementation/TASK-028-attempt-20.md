@@ -1,0 +1,13 @@
+# TASK-028 attempt-20 实施报告
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/planning-transaction.ts、src/core/lead-capsule.ts、src/core/autopilot-engine.ts、test/lead-runtime.test.ts
+- completed_scope: 原发布journal与五制品同存不可变项目claim和可变lease，绑定项目实址/登记库摘要/run创建身份/审查token/源与目标Capsule。正常step读取并拒绝跨库/错身份，原执行消费者更新reserved→prepared→starting→running→ended；原action/docs锁保护，未终结claim阻止不同事务覆盖。持久期限到期不释放归属、不允许未知重启，同owner按原任务证据重接。
+- actual_normal_entry: 正常stepAutopilot已读取项目归属；正常无选项终态step在两个冷进程中补齐run已终结但项目lease未终结的保存窗口，幂等且不启动worker。新存储没有独立offline专用模式开关。真实自动发布/启动仍受既有门限制，本轮完整执行链通过现有外部worker替身适配器验证。
+- remaining_gaps: 当前安全首版同项目只允许一个未终结claim，不支持跨登记库迁移/新run强制接管。手动stop、prepared未启动及限流最终停止的项目归属释放尚待下一批完整证明，不能把留住归属当自动释放；未知worker永不自动释放。F03不可变执行基准、正常correct完整自动续跑与正式成组集成仍缺，整Task IN_PROGRESS。
+- anchors_touched: Journal/validate/commitPlanningFiles、planningRegistryFingerprint/projectClaimLease/recoverEndedProjectClaim、publishLeadCorrection、stepAutopilot/startPlanningActionLocked。
+- verification: 最终19/19 PASS73.553秒及四工程types/diff PASS；受影响来源/历史17/17 PASS59.537秒，未再改的事务/历史/split13/13 PASS8.592秒。详见独立Review20；临时仓库/自有Node，无真实模型调用。通过后源码不再修改。
+- active_findings: none
+- scope_or_baseline_notes: Spec先明确四文件原子例外，合同planning PASS后实施。全部旧dirty保留，无提交push/安装部署/真实网络模型凭据收费。claim进入原digest；可变lease严格schema但非认证签名，不声称防同权限恶意改写。项目锁非外部编辑器物理原子事务。旧无claim事务兼容但不自动补授予项目权利；历史测试先证明新未结claim拒绝替换，再明确构造旧版无claim收据继续原历史断言，未放宽断言。

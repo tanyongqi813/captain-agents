@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { context } from './helpers.ts';
@@ -9,6 +9,7 @@ import { ensureHome, jobDir } from '../src/core/paths.ts';
 import { addProject } from '../src/core/project.ts';
 import { planDispatch } from '../src/core/plan-dispatch.ts';
 import { CAPSULE_SECTIONS, TASK_SECTIONS, capsuleFingerprint } from '../src/core/task-plan.ts';
+import { planningSnapshotPath, readPlanningSnapshot, writePlanningSnapshot } from '../src/core/planning-snapshot.ts';
 import { dispatch } from '../src/core/dispatch.ts';
 import { workerPrompt } from '../src/core/prompt.ts';
 import { vendorOf, whos } from '../src/core/roster.ts';
@@ -281,6 +282,89 @@ test('起点缺 Capsule 明列的源码锚点：在注册任务、开副本之�
   assert.equal((await listJobs()).length, 1);
 });
 
+test('正常规划派发自动生成不可变快照：Capsule 不在起点也能派发，冷重读正文仍是原文', async t => {
+  const rel = 'docs/execution/TASK-001/attempt-01.md';
+  const capsule = capsuleText('TASK-001');
+  const c = await plannedProject(t, {
+    'docs/TASK_LIST.md': listTable([row('TASK-001', '未进起点', 'READY', 'none', '01')]),
+    'docs/tasks/TASK-001.md': specText({ attempt: '01' }),
+    'src/core/anchor.ts': 'export const anchor = 1;\n',
+  }, 'snap-plan');
+  await mkdir(join(c.repo, 'docs/execution/TASK-001'), { recursive: true });
+  await writeFile(join(c.repo, ...rel.split('/')), capsule);
+  const base = (await c.git(['rev-parse', 'main'])).trim();
+  const jobs = await planDispatch({ project: 'snap-plan', taskId: 'TASK-001', who: ['codex:high'] }, noop);
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].base, base);
+  const prompt = await readFile(join(jobDir(jobs[0].id), 'prompt.md'), 'utf8');
+  assert.match(prompt, /CAPSULE-ONLY-TASK-001/);
+  assert.match(prompt, /## 本轮唯一目标/);
+  assert.equal(prompt.includes('SPEC-ONLY'), false);
+  const names = (await readdir(join(c.home, 'planning-snapshots'))).filter(name => name.endsWith('.json'));
+  assert.equal(names.length, 1);
+  const record = JSON.parse(await readFile(join(c.home, 'planning-snapshots', names[0]), 'utf8')) as {
+    project: string; base: string; transaction: string; rel: string; digest: string; text: string;
+  };
+  assert.equal(record.project, await realpath(c.repo));
+  assert.equal(record.base, base);
+  assert.equal(record.rel, rel);
+  assert.equal(record.text, capsule);
+  assert.equal(record.transaction, `plan:TASK-001:01:${capsuleFingerprint(capsule)}`);
+  assert.equal(names[0], `${record.digest}.json`);
+  assert.deepEqual(await readPlanningSnapshot({
+    project: record.project, base: record.base, transaction: record.transaction, rel: record.rel, digest: record.digest,
+  }), { version: 1, ...record });
+  // 同一份绑定再派一次仍是同一个快照文件，仓库也不被自动提交。
+  const again = await planDispatch({ project: 'snap-plan', taskId: 'TASK-001', who: ['codex:high'] }, noop);
+  assert.equal(again.length, 1);
+  assert.deepEqual((await readdir(join(c.home, 'planning-snapshots'))).filter(name => name.endsWith('.json')), names);
+  assert.match(await c.git(['status', '--porcelain', '-uall']), /docs\/execution\/TASK-001\/attempt-01\.md/);
+  assert.equal((await c.git(['rev-parse', 'HEAD'])).trim(), base);
+  // 执行说明以外的未提交文件仍被原 dirty 检查拒绝。
+  await writeFile(join(c.repo, 'src/core/dirty.ts'), 'export const dirty = 1;\n');
+  await assert.rejects(planDispatch({ project: 'snap-plan', taskId: 'TASK-001', who: ['codex:high'] }, noop), /没提交/);
+  await rm(join(c.repo, 'src/core/dirty.ts'));
+  assert.equal((await listJobs()).length, 2);
+  // 源码锚点改到起点里没有的文件：快照不能代替 blob 检查。
+  await writeFile(join(c.repo, ...rel.split('/')), capsuleText('TASK-001', { anchors: '1. `src/core/missing.ts` — 没有这个文件。' }));
+  await assert.rejects(planDispatch({ project: 'snap-plan', taskId: 'TASK-001', who: ['codex:high'] }, noop), /源码锚点/);
+  // 任务不再是 READY：权威重读拒绝，不因为已经有快照就放行。
+  await writeFile(join(c.repo, 'docs/TASK_LIST.md'), listTable([row('TASK-001', '未进起点', 'DRAFT', 'none', '01')]));
+  await writeFile(join(c.repo, 'docs/tasks/TASK-001.md'), specText({ status: 'DRAFT', attempt: '01' }));
+  await assert.rejects(planDispatch({ project: 'snap-plan', taskId: 'TASK-001', who: ['codex:high'] }, noop), /现在不能派发/);
+  assert.equal((await listJobs()).length, 2);
+});
+
+test('精确脏文件豁免：检查之后新出现的其他脏文件仍拒绝，只有 Capsule 可以未提交', async t => {
+  const rel = 'docs/execution/TASK-001/attempt-01.md';
+  const capsule = capsuleText('TASK-001');
+  const c = await plannedProject(t, {
+    'docs/TASK_LIST.md': listTable([row('TASK-001', '精确豁免', 'READY', 'none', '01')]),
+    'docs/tasks/TASK-001.md': specText({ attempt: '01' }),
+    'src/core/anchor.ts': 'export const anchor = 1;\n',
+  }, 'dirty-allow');
+  await mkdir(join(c.repo, 'docs/execution/TASK-001'), { recursive: true });
+  await writeFile(join(c.repo, ...rel.split('/')), capsule);
+  const raced = join(c.repo, 'src/core/raced.ts');
+  await assert.rejects(planDispatch({ project: 'dirty-allow', taskId: 'TASK-001', who: ['codex:high'] }, noop, async () => {
+    await writeFile(raced, 'export const raced = 1;\n');
+  }), /主目录有 1 个文件没提交（src\/core\/raced\.ts）/);
+  assert.equal((await listJobs()).length, 0, '竞态脏文件必须在注册任务前拒绝');
+  await rm(raced);
+  const jobs = await planDispatch({ project: 'dirty-allow', taskId: 'TASK-001', who: ['codex:high'] }, noop);
+  assert.equal(jobs.length, 1);
+  assert.match(await readFile(join(jobDir(jobs[0].id), 'prompt.md'), 'utf8'), /CAPSULE-ONLY-TASK-001/);
+  const prompt = join(c.home, 'cache', 'direct-prompt.md');
+  await writeFile(prompt, capsule);
+  const baseOptions = { who: ['codex:high'], project: 'dirty-allow', title: 'TASK-001', summary: '白名单格式。', dirtyOk: false as const };
+  for (const bad of ['/tmp/a.ts', 'src\\a.ts', 'src//a.ts', '.', '..', 'src/../a.ts', 'src/./a.ts', '']) {
+    await assert.rejects(dispatch(prompt, { ...baseOptions, dirtyAllow: [bad] }, noop), /白名单/);
+  }
+  await assert.rejects(dispatch(prompt, { ...baseOptions, dirtyAllow: Array.from({ length: 9 }, (_, i) => `src/f${i}.ts`) }, noop), /白名单不合法/);
+  await assert.rejects(dispatch(prompt, { ...baseOptions, dirtyAllow: [rel, rel] }, noop), /路径不合法/);
+  assert.equal((await listJobs()).length, 1);
+});
+
 test('派发后规划文件原样未动：工作台不改任务状态', async t => {
   const c = await plannedProject(t, {
     'docs/TASK_LIST.md': listTable([row('TASK-001', '任务', 'READY', 'none', '01')]),
@@ -306,4 +390,118 @@ test('外层节流层保留：DeepSeek/Kimi 仍追加既有 workerPrompt，其�
   for (const who of whos.filter(item => !frugal(item))) {
     assert.equal(workerPrompt(body, who), body, `${who} 的正文不多一个字`);
   }
+});
+test('独立不可变规划快照：写入幂等、冷重读，且只带快照引用即可派发', async t => {
+  const rel = 'docs/execution/TASK-001/attempt-01.md';
+  const capsule = capsuleText('TASK-001');
+  const c = await plannedProject(t, {
+    'docs/TASK_LIST.md': listTable([row('TASK-001', '快照派发', 'READY', 'none', '01')]),
+    'docs/tasks/TASK-001.md': specText({ attempt: '01' }),
+    'src/core/anchor.ts': 'export const anchor = 1;\n',
+  }, 'snap');
+  // 这一轮 Capsule 只在工作区：项目 Git 起点里没有它，旧路径必须照旧拒绝。
+  await mkdir(join(c.repo, 'docs/execution/TASK-001'), { recursive: true });
+  await writeFile(join(c.repo, ...rel.split('/')), capsule);
+  const prompt = join(c.home, 'cache', 'direct-prompt.md');
+  await writeFile(prompt, capsule);
+  const project = await realpath(c.repo), base = (await c.git(['rev-parse', 'HEAD'])).trim();
+  const capsuleRef = { rel, fingerprint: capsuleFingerprint(capsule), anchors: ['src/core/anchor.ts'] };
+  await assert.rejects(dispatch(prompt, { who: ['codex:high'], project: 'snap', title: 'TASK-001', summary: '快照派发。', dirtyOk: true, capsule: capsuleRef }, noop),
+    /所选起点 [0-9a-f]{7} 里没有 docs\/execution\/TASK-001\/attempt-01\.md/);
+  // 快照：同内容重放返回同一引用，换内容换引用，引用是完整摘要。
+  const digest = await writePlanningSnapshot({ project, base, transaction: 'tx-snap-1', rel, text: capsule });
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.equal(await writePlanningSnapshot({ project, base, transaction: 'tx-snap-1', rel, text: capsule }), digest, '同内容重放返回同一引用');
+  assert.notEqual(await writePlanningSnapshot({ project, base, transaction: 'tx-snap-1', rel, text: `${capsule}\n` }), digest, '换内容换引用');
+  const otherProject = await realpath(await mkdir(join(c.temp, 'other-binding'), { recursive: true }).then(() => join(c.temp, 'other-binding')));
+  const altBase = 'a'.repeat(40), altRel = 'docs/tasks/TASK-001.md';
+  const byProject = await writePlanningSnapshot({ project: otherProject, base, transaction: 'tx-snap-1', rel, text: capsule });
+  const byBase = await writePlanningSnapshot({ project, base: altBase, transaction: 'tx-snap-1', rel, text: capsule });
+  const byTransaction = await writePlanningSnapshot({ project, base, transaction: 'tx-snap-1b', rel, text: capsule });
+  const byRel = await writePlanningSnapshot({ project, base, transaction: 'tx-snap-1', rel: altRel, text: capsule });
+  assert.equal(new Set([digest, byProject, byBase, byTransaction, byRel]).size, 5, '相同正文、不同绑定必须是不同引用');
+  assert.equal(await writePlanningSnapshot({ project: otherProject, base, transaction: 'tx-snap-1', rel, text: capsule }), byProject, '不同绑定各自幂等');
+  const [left, right] = await Promise.all([
+    writePlanningSnapshot({ project, base, transaction: 'tx-concurrent-a', rel, text: capsule }),
+    writePlanningSnapshot({ project, base, transaction: 'tx-concurrent-b', rel, text: capsule }),
+  ]);
+  assert.notEqual(left, right, '并发的不同绑定不能共用一个文件');
+  assert.equal((await readPlanningSnapshot({ project, base, transaction: 'tx-concurrent-a', rel, digest: left })).transaction, 'tx-concurrent-a');
+  assert.equal((await readPlanningSnapshot({ project, base, transaction: 'tx-concurrent-b', rel, digest: right })).transaction, 'tx-concurrent-b');
+  // 冷重读：每次都从磁盘按引用重算摘要，不经任何内存缓存。
+  assert.deepEqual(await readPlanningSnapshot({ project, base, transaction: 'tx-snap-1', rel, digest }),
+    { version: 1, project, base, transaction: 'tx-snap-1', rel, digest, text: capsule });
+  // 显式携带快照引用：起点没有 Capsule 也能派发，正文仍是这份原文；源码锚点仍要求是 base 里的普通 blob。
+  const [job] = await dispatch(prompt, { who: ['codex:high'], project: 'snap', title: 'TASK-001', summary: '快照派发。', dirtyOk: true,
+    capsule: { ...capsuleRef, snapshot: { digest, transaction: 'tx-snap-1' } } }, noop);
+  assert.match(await readFile(join(jobDir(job.id), 'prompt.md'), 'utf8'), /CAPSULE-ONLY-TASK-001/);
+  assert.equal((await listJobs()).length, 1);
+});
+
+test('规划快照拒绝：篡改、符号链接、跨项目与不同 base 都不能派发', async t => {
+  const rel = 'docs/execution/TASK-001/attempt-01.md';
+  const capsule = capsuleText('TASK-001');
+  const files = {
+    'docs/TASK_LIST.md': listTable([row('TASK-001', '快照拒绝', 'READY', 'none', '01')]),
+    'docs/tasks/TASK-001.md': specText({ attempt: '01' }),
+    'src/core/anchor.ts': 'export const anchor = 1;\n',
+  };
+  const c = await plannedProject(t, files, 'snap-reject');
+  await mkdir(join(c.repo, 'docs/execution/TASK-001'), { recursive: true });
+  await writeFile(join(c.repo, ...rel.split('/')), capsule);
+  const prompt = join(c.home, 'cache', 'direct-prompt.md');
+  await writeFile(prompt, capsule);
+  const project = await realpath(c.repo), base = (await c.git(['rev-parse', 'HEAD'])).trim();
+  const digest = await writePlanningSnapshot({ project, base, transaction: 'tx-snap-2', rel, text: capsule });
+  const options = { who: ['codex:high'], project: 'snap-reject', title: 'TASK-001', summary: '快照拒绝。', dirtyOk: true,
+    capsule: { rel, fingerprint: capsuleFingerprint(capsule), anchors: ['src/core/anchor.ts'], snapshot: { digest, transaction: 'tx-snap-2' } } };
+  const file = planningSnapshotPath(digest);
+  const record = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+  // 1) 篡改：正文改了但摘要没改，重算摘要时对不上。
+  await writeFile(file, JSON.stringify({ ...record, text: `${capsule}篡改` }));
+  await assert.rejects(dispatch(prompt, options, noop), /内容摘要对不上，快照被改动过/);
+  await writeFile(file, JSON.stringify(record));
+  // 逐一改项目、起点、事务、路径；调用方也改用新值，旧引用仍因摘要不符被拒绝。
+  const intact = JSON.stringify(record);
+  const tamperedProject = await realpath(await mkdir(join(c.temp, 'tampered-project'), { recursive: true }).then(() => join(c.temp, 'tampered-project')));
+  const replacements = {
+    project: tamperedProject,
+    base: 'b'.repeat(40),
+    transaction: 'tx-snap-2-tampered',
+    rel: 'docs/execution/TASK-001/attempt-02.md',
+  };
+  for (const field of ['project', 'base', 'transaction', 'rel'] as const) {
+    const next = { ...record, [field]: replacements[field] };
+    await writeFile(file, JSON.stringify(next));
+    await assert.rejects(readPlanningSnapshot({
+      project: String(next.project), base: String(next.base), transaction: String(next.transaction), rel: String(next.rel), digest,
+    }), /内容摘要对不上/, field);
+    await writeFile(file, intact);
+  }
+  // 2) 符号链接：同一引用被换成链接也拒绝（Windows 普通用户建不了符号链接，跳过这一小步）。
+  if (process.platform !== 'win32') {
+    const copy = join(c.temp, 'snapshot-copy.json');
+    await writeFile(copy, JSON.stringify(record));
+    await rename(file, `${file}.bak`);
+    await symlink(copy, file);
+    await assert.rejects(dispatch(prompt, options, noop), /不是普通文件（可能是符号链接）/);
+    await rm(file);
+    await rename(`${file}.bak`, file);
+  }
+  // 3) 跨项目：另一个项目拿着同一引用也不能用（同一台机器、同一个状态目录，只是项目不同）。
+  const { exec } = await import('./helpers.ts');
+  const otherRepo = join(c.temp, 'other-project');
+  await mkdir(otherRepo, { recursive: true });
+  const inOther = async (args: string[]) => { const r = await exec('git', args, otherRepo, c.env); assert.equal(r.code, 0, r.stderr); return r.stdout.trim(); };
+  await inOther(['init', '-b', 'main']);
+  await writeFile(join(otherRepo, 'base.txt'), '起点\n');
+  await inOther(['add', '.']); await inOther(['commit', '-m', 'init']);
+  await addProject('snap-other', await realpath(otherRepo), {});
+  await assert.rejects(dispatch(prompt, { ...options, project: 'snap-other' }, noop), /属于另一个项目/);
+  // 4) 不同 base：同一引用绑定的起点变了也必须拒绝。
+  await c.git(['commit', '--allow-empty', '-m', '第二个起点']);
+  const next = (await c.git(['rev-parse', 'HEAD'])).trim();
+  assert.notEqual(next, base);
+  await assert.rejects(dispatch(prompt, { ...options, base: next }, noop), /绑定的起点和这次派发选的起点不一致/);
+  assert.equal((await listJobs()).length, 0, '全部拒绝都发生在注册任务之前');
 });

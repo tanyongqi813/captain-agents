@@ -1,0 +1,11 @@
+# TASK-045 attempt-11 实施报告
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: test/lead-runtime.test.ts
+- completed_scope: 保留旧离线限流/进程恢复组与断言，增加正常发布服务变体；正常组明确没有offlinePlanning*属性。
+- verification: planning PASS；新增正常恢复7/7 PASS23.700秒；diff PASS，无失败/纠偏。真实退出17且process_error一次恢复、manual/活PID不恢复；明确notStarted限流一次退避，unknown/错token不重发，实际Node收到新全文/候选。未改生产，不重复旧组/types。
+- active_findings: none
+- remaining_gaps: 当前仍缺已保存但实际不可恢复session的结构化未启动拒绝消费；真实供应商证据/配置及F03基准/正式启用未过。
+- scope_or_baseline_notes: 所有自有Node回收，无真实网络模型凭据收费/安装部署/提交push。

@@ -1,0 +1,12 @@
+# TASK-028 attempt-18 实施报告
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/autopilot-engine.ts、src/cli/autopilot.ts、test/autopilot-engine.test.ts
+- completed_scope: 正常resume失败时重读登记，区分活进程/死进程等待期限/并发变化；CLI list/status实际消费核心期限判据。原正常launch/run接管规则不改。
+- remaining_gaps: 项目CLAIMED成组租约、F03不可变基准与正式发布集成未过；不声称全Task完成或部署。
+- anchors_touched: resumeAutopilot、engineRecoveryWaitUntil、CLI progress、新两项租约恢复反馈测试。
+- verification: planning PASS；node --test --test-name-pattern="租约恢复反馈|受控恢复" test/autopilot-engine.test.ts → 4/4 PASS 1.932秒；npm run typecheck四工程PASS；git diff --check PASS。latest_code_covered: yes。
+- active_findings: F-06 resolved
+- scope_or_baseline_notes: 实际自有Node退出，默认launch未到期拒绝；正常CLI list/status执行reconcile后仍保留lease/action/次数，等待提示准确。期限过后通过受控resume注入外部动作替身并运行正常runAutopilot，原job认领、start0、同run/次数1、needs_owner及lease清除。到期后未使用默认launch真实worker；不声称其完整生产派发验收。无离线专用开关，无纠偏，无真实模型网络凭据收费/安装部署/提交push，全部已有dirty保留。

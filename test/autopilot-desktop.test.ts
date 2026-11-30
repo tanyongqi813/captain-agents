@@ -191,3 +191,58 @@ test('负责人摘要取最后一份已验证决定，不把历史通过当成�
   const summary = (await autopilotView()).autopilots[0].leadReview!.decision!;
   assert.equal(summary.action, 'owner'); assert.equal(summary.reason, '最新仍需主人处理。');
 });
+
+test('队列同意：真实专门桥持久范围、冷幂等、撤销及坏记录拒绝，始终不执行', async t => {
+  const c = await world(t);
+  const { queueConsentActions } = await import('../app/main/autopilot-bridge.ts');
+  const { randomUUID } = await import('node:crypto');
+  const { exec } = await import('./helpers.ts');
+  const { settingsPatch } = await import('../app/main/actions.ts');
+  let refreshed = 0; const bridge = queueConsentActions(async () => { refreshed++; });
+  assert.deepEqual(await bridge.read([]), { enabled: false, activation: 'blocked', records: [] });
+  const scope = { projects: ['demo'], concurrency: 2, attempts: 3, minutes: 10, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: new Date(Date.now() + 3600000).toISOString(), stopOnError: true };
+  const request = randomUUID(), input = { confirmed: true, request, scope };
+  for (const args of [[], [{ ...input, confirmed: false }], [input, input], [{ ...input, repo: c.repo }]]) await assert.rejects(bridge.record(args));
+  for (const patch of [{ queueConsent: input }, { queueAllowed: true }]) assert.throws(() => settingsPatch(patch));
+  const { writeSettings } = await import('../src/core/settings.ts');
+  await assert.rejects(writeSettings({ queueAllowed: true } as never));
+  for (const bad of [{ ...scope, concurrency: 0 }, { ...scope, stopOnError: false }, { ...scope, reviewers: scope.writers }, { ...scope, projects: ['missing'] }, { ...scope, repo: c.repo }]) {
+    await assert.rejects(bridge.record([{ confirmed: true, request: randomUUID(), scope: bad }]));
+  }
+  const result = await bridge.record([input]); assert.equal(result.enabled, false); assert.equal(result.activation, 'blocked');
+  const record = result.records[0]; assert.deepEqual(record.scope, scope); assert.equal(record.repos[0].repo, c.repo);
+  const file = join(c.home, 'queue-consents.json'), bytes = await readFile(file, 'utf8');
+  const code = `import{recordQueueConsent}from ${JSON.stringify(new URL('../src/core/queue-consent.ts', import.meta.url).href)};process.stdout.write(JSON.stringify(await recordQueueConsent(${JSON.stringify({ request, scope })})));`;
+  const cold = await exec(process.execPath, ['--input-type=module', '-e', code], c.repo, c.env);
+  assert.equal(cold.code, 0, cold.stderr); assert.deepEqual(JSON.parse(cold.stdout), result); assert.equal(await readFile(file, 'utf8'), bytes);
+  await assert.rejects(bridge.record([{ ...input, scope: { ...scope, attempts: 4 } }]), /内容不同/);
+  const revoked = await bridge.revoke([record.id]); assert.ok(revoked.records[0].revokedAt); assert.equal(revoked.enabled, false);
+  const revokedBytes = await readFile(file, 'utf8'); await bridge.revoke([record.id]);
+  assert.equal(await readFile(file, 'utf8'), revokedBytes);
+  assert.ok((await bridge.record([input])).records[0].revokedAt); assert.equal(await readFile(file, 'utf8'), revokedBytes);
+  const corrupt = JSON.parse(revokedBytes); corrupt.records[0].scope.attempts = 99; await writeFile(file, JSON.stringify(corrupt));
+  await assert.rejects(bridge.read([]), /损坏/); await assert.rejects(bridge.record([input]), /损坏/); await assert.rejects(bridge.revoke([record.id]), /损坏/);
+  assert.equal(refreshed, 4); assert.equal((await listAutopilots()).runs.length, 0); assert.deepEqual(await c.jobs(), []);
+});
+
+test('队列同意：历史/字节/链接边界拒绝且不删除，冷并发只记录同一请求', async t => {
+  const c = await world(t);
+  const { queueConsentActions } = await import('../app/main/autopilot-bridge.ts');
+  const { randomUUID, createHash } = await import('node:crypto');
+  const { exec } = await import('./helpers.ts');
+  const { symlink, rm } = await import('node:fs/promises');
+  const scope = { projects: ['demo'], concurrency: 1, attempts: 1, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: new Date(Date.now() + 3600000).toISOString(), stopOnError: true };
+  const request = randomUUID();
+  const code = `import{recordQueueConsent}from ${JSON.stringify(new URL('../src/core/queue-consent.ts', import.meta.url).href)};process.stdout.write(JSON.stringify(await recordQueueConsent(${JSON.stringify({ request, scope })})));`;
+  const cold = await Promise.all([1, 2].map(() => exec(process.execPath, ['--input-type=module', '-e', code], c.repo, c.env)));
+  cold.forEach(x => assert.equal(x.code, 0, x.stderr)); assert.deepEqual(JSON.parse(cold[0].stdout), JSON.parse(cold[1].stdout));
+  const bridge = queueConsentActions(async () => {}), record = (await bridge.read([])).records[0], file = join(c.home, 'queue-consents.json');
+  const records = Array.from({ length: 64 }, () => ({ ...record, id: randomUUID(), request: randomUUID() }));
+  const body = { schema: 1, records }, full = JSON.stringify({ ...body, checksum: createHash('sha256').update(JSON.stringify(body)).digest('hex') });
+  await writeFile(file, full); assert.equal((await bridge.read([])).records.length, 64);
+  await assert.rejects(bridge.record([{ confirmed: true, request: randomUUID(), scope }]), /到限/); assert.equal(await readFile(file, 'utf8'), full);
+  await writeFile(file, ' '.repeat(256 * 1024 + 1)); await assert.rejects(bridge.read([]), /文件无效/);
+  const outside = join(c.temp, 'outside-consent.json'); await writeFile(outside, full); await rm(file); await symlink(outside, file);
+  await assert.rejects(bridge.read([]), /文件无效/); await assert.rejects(bridge.revoke([record.id]), /文件无效/);
+  assert.equal(await readFile(outside, 'utf8'), full); assert.equal((await listAutopilots()).runs.length, 0);
+});

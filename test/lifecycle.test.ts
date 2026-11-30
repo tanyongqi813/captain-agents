@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile, access, mkdir, symlink, readdir, appendFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { context, until, desktopView, killLeftover, exec } from './helpers.ts';
+import { context, declareDeepseekHigh, until, desktopView, killLeftover, exec } from './helpers.ts';
 import { alive } from '../src/core/fsx.ts';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -594,6 +594,7 @@ test('清理 Grok 活时，它在 ~/.grok/sessions 下的会话文件夹一起�
 
 test('选手一律看不到名字带密钥字样的环境变量，别的照常继承；DeepSeek 另用单独的 Codex 文件夹', async t => {
   const c = await context(t);
+  await declareDeepseekHigh(c.home);
   assert.equal((await c.add([])).code, 0);
   const keys = { OPENAI_API_KEY: 'test-openai', CODEX_API_KEY: 'test-codex', CODEX_ACCESS_TOKEN: 'test-token', DEEPSEEK_API_KEY: 'test-deepseek',
     OTHER_SERVICE_API_KEY: 'test-other', My_Db_Password: 'test-password', GH_TOKEN: 'test-gh', SSH_AUTH_SOCK: '/test/agent.sock' };

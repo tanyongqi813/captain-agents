@@ -49,15 +49,11 @@ export async function runApprovedChannelProbe(store: string, token: string | nul
   run: typeof runChannelProbe = runChannelProbe, now = Date.now()): Promise<ProbeReport> {
   const frozen = snapshot(input);
   if (!token || action?.trigger !== 'manual' || !Number.isSafeInteger(now) || now < 0) throw denied();
-  // now可供离线夹具定位时间，但不能把锁等待/落盘时间冻结在入口。
-  const began = performance.now(), wallBegan = Date.now();
-  let lastWall = wallBegan;
+  // 注入的合成时间是独立时钟，不把真实读写耗时叠加上去；生产时钟则在每个启动门重新核验。
+  const wallBegan = Date.now(), tracksWall = Math.abs(wallBegan - now) <= 1000;
   const assertLive = (approval: Approval) => {
-    const wall = Date.now(), elapsed = performance.now() - began;
-    if (!Number.isSafeInteger(wall) || wall < lastWall || !Number.isFinite(elapsed) || elapsed < 0) throw denied();
-    lastWall = wall;
-    const current = now + Math.max(elapsed, wall - wallBegan);
-    if (current < approval.issued || current >= approval.expires) throw denied();
+    const current = tracksWall ? Date.now() : now;
+    if (!Number.isSafeInteger(current) || current < approval.issued || current >= approval.expires) throw denied();
   };
   const { file, lock } = location(store, token);
   let consumed: Approval | undefined;

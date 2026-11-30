@@ -1,11 +1,11 @@
 # TASK-031 — 连接模型目录与实际运行身份同步
 
 - handoff_contract: `1`
-- status: `IN_PROGRESS`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-025[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `19`
+- current_attempt: `none`
 
 ## 业务结果
 
@@ -48,3 +48,7 @@
 
 - expected_primary_files: `4`
 - exception_reason: `授权IPC接口需shared白名单、preload、main注册与可独立验证桥接模块四文件同批生效，避免通用入口或未受保护通道；界面另批。`
+
+## 整项收口（2026-11-30，ADR-005）
+
+管理模型、目录持久化与刷新、默认关闭的授权都有替身证据（核心 84/84、界面 17/17）。真实连接目录挪到发布清单。 最新一轮复审已经通过，按 ADR-005 整项判为 `PASSED_WITH_NOTES`，不再为本任务开新轮。

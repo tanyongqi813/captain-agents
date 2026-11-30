@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { resolve, relative } from 'node:path';
 
+const explicitAny = /(?<!\.)\bany\b/;
+
 test('core 的所有 import / re-export 只能留在核心或依赖包，不能回头引用 CLI 或应用', async () => {
   const core = resolve('src/core');
   for (const name of await readdir(core, { recursive: true })) {
@@ -18,9 +20,11 @@ test('core 的所有 import / re-export 只能留在核心或依赖包，不能�
 });
 
 test('应用和核心源代码不使用显式 any', async () => {
+  assert.doesNotMatch('AbortSignal.any([first, second])', explicitAny);
+  for (const source of ['value: any', 'value as any', 'factory<any>()']) assert.match(source, explicitAny);
   for (const dir of ['src', 'app']) for (const name of await readdir(dir, { recursive: true })) {
     if (!/\.tsx?$/.test(name)) continue;
-    assert.doesNotMatch(await readFile(resolve(dir, name), 'utf8'), /\bany\b/, `${dir}/${name}`);
+    assert.doesNotMatch(await readFile(resolve(dir, name), 'utf8'), explicitAny, `${dir}/${name}`);
   }
 });
 

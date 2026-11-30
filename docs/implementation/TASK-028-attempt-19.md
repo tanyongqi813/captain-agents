@@ -1,0 +1,12 @@
+# TASK-028 attempt-19 实施报告
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/autopilot-engine.ts、test/lead-runtime.test.ts
+- completed_scope: 修复F07，现有规划启动消费者在原action锁内共用项目docs锁，find前/后及starting锁内重验当前Capsule/Spec/台账指针。发布和启动准入串行，来源变化不启动、不改prepared/token/预算次数。
+- remaining_gaps: 仍是显式离线消费者，真实自动发布/基准未批准；没有项目CLAIMED跨run期限/转移协议，不称AC3/4或整Task通过。
+- anchors_touched: startPlanningAction、startPlanningActionLocked、assertSource、项目认领启动竞态测试。
+- verification: planning PASS；最终项目竞态四项+原真实假进程冷认领共5/5 PASS14.005秒；四工程typecheck/diff PASS；latest_code_covered: yes（通过后仅缩进整理）。首4/4通过后追加锁竞争并强化starting内重验，因源码变化重跑相关组，无失败/纠偏。
+- active_findings: F-07 resolved
+- scope_or_baseline_notes: 三个实际来源文件修改负例start0/run字节不变。实际冷Node竞争docs锁，在find和start时均未进入，抛出启动未知异常后释放项目锁，原starting保留。旧外部启动落盘断点两个冷消费者接原job，未重复启动。长外部start期间也持项目锁，其他平台发布等待或超时拒绝；不强抢/解锁，不保证外部编辑器遵守锁，不是OS原子事务或租约。真实网络模型凭据收费/安装部署/本仓提交push均无，已有dirty保留。

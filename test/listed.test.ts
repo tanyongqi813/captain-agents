@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { context, fixture, root } from './helpers.ts';
+import { context, declareDeepseekHigh, fixture, root } from './helpers.ts';
 import { checkListed, listedProviders, listedWho, unlistedProviders } from '../src/core/listed.ts';
 import { buildView } from '../src/core/view.ts';
 import { checkQuota, ensureQuota, queryQuota, readQuotaCache } from '../src/core/quota.ts';
@@ -100,6 +100,7 @@ test('看板只列找到且平台开放的选手和额度；设置原样保留�
 
 test('没找到程序直接拒绝，force 不放行；没有任务、批次或副本', async t => {
   const c = await context(t);
+  await declareDeepseekHigh(c.home);
   await c.add();
   for (const who of ['codex:high', 'deepseek:high']) {
     const result = await c.cli(['run', c.task, '--summary', '测试未安装的程序', '--who', who, '--force'], {

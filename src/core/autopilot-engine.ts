@@ -1,10 +1,11 @@
-import { mkdir, open, readdir, rm } from 'node:fs/promises';
+import { mkdir, open, readdir, rm, lstat, readFile, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { nodeCommand } from './node-runtime.ts';
-import { backgroundSpawn, alive, processSince } from './platform.ts';
-import { withLock, writeAtomic } from './fsx.ts';
+import { backgroundSpawn, alive, processSince, stillRunning } from './platform.ts';
+import { matchesHeldLock, withLock, writeAtomic } from './fsx.ts';
+import { projectClaimLease, recoverEndedProjectClaim, recoverEndedProjectClaimLocked } from './planning-transaction.ts';
 import { engineEnvironment, engineSnapshot, killEngine, readReport, rememberSession, resumeMember, wakeGate } from './wake.ts';
 import { hasCode } from './fsx.ts';
 import { finish, leftBy, readJob, updateJob } from './job.ts';
@@ -12,12 +13,13 @@ import type { Job } from './job.ts';
 import { jobDir, paths, safeName } from './paths.ts';
 import { stop } from './commands.ts';
 import { killGroup } from './runner.ts';
-import { planDispatch } from './plan-dispatch.ts';
-import { readTaskPlan } from './task-plan.ts';
+import { planDispatch, preparePlanningSnapshot } from './plan-dispatch.ts';
+import { readTaskPlan, loadHandoffFiles, contractMetadata, capsuleFingerprint, parseTaskList, taskHeading } from './task-plan.ts';
 import { changedFiles, git } from './worktree.ts';
 import { dispatch } from './dispatch.ts';
 import { checkQuota, ensureQuota } from './quota.ts';
 import { readSettings } from './settings.ts';
+import { checkChoice } from './policy.ts';
 import { isolationOf, spec } from './roster.ts';
 import { selection } from './workers.ts';
 import {
@@ -32,7 +34,8 @@ import { buildPacket, continueBody, evidenceFingerprint, parseDiagnosis, quotaSi
 import type { DiagnosisCause, DiagnosisEvidence, OwnerCode } from './autopilot-diagnosis.ts';
 import { activateFlowSplit, startFlowWriter, stepFlowReview, stepFlowVerify } from './autopilot-flow.ts';
 import type { FlowDeps } from './autopilot-flow.ts';
-import { assertAutopilotWorktree, captureAutopilotPatch } from './autopilot-worktree.ts';
+import { currentLeadCapsule, assertLeadOrigin } from './lead-runtime.ts';
+import { assertAutopilotWorktree, captureAutopilotPatch, readAutopilotPatch, prepareAutopilotWorktree } from './autopilot-worktree.ts';
 
 // 无人看守的确定性推进器（docs/tasks/TASK-009.md、docs/tasks/TASK-010.md）。它是隔离外的后台进程（autopilot-entry.ts），
 // 每走一步都是同一个形状：在锁里核对状态与动作令牌 → 记下"要做什么"（意图）→ 再动手做外部工作 → 回来落盘结果。
@@ -77,9 +80,17 @@ export type DiagnosisSettled =
   | { state: 'failed'; kind: 'quota' | 'timeout' | 'crashed' };
 
 export type AutopilotDeps = {
+  offlinePlanningStart?: true;
+  offlinePlanningResume?: true;
+  offlinePlanningFallback?: true;
+  offlinePlanningBackoff?: true;
+  offlinePlanningRecovery?: true;
+  offlineWriterHandoff?: true;
+  offlineQueueExecution?: true;
   flow?: FlowDeps;
   // 真正出去干活的那一步。生产是规划派发；测试替身自己记账也自己回话。
-  start?: (intent: StartIntent) => Promise<{ jobs: string[] }>;
+  start?: (intent: StartIntent, signal?: AbortSignal) => Promise<{ jobs: string[]; refusal?: {
+    run: string; token: string; kind: 'rate_limited' | 'session_unavailable'; notStarted: true } }>;
   // 外部动作留下的证据：崩溃后靠它认领，绝不重复派活。
   find?: (run: AutopilotRun, action: AutopilotAction) => Promise<string[] | null>;
   inspect?: (jobs: string[]) => Promise<'running' | 'done' | 'failed'>;
@@ -122,14 +133,70 @@ async function abortStarted(ids: string[]) {
 
 // 生产替身：规划派发会重新读规划、走策略/额度/隔离/并发校验，并把这一枪的令牌写进任务记录。
 // 诊断说"补做"时改叫醒上一轮那件活：副本里有没被接受的改动，重派一件新的会把这些改动丢掉。
+function structuredClaimedFallback(run: AutopilotRun, intent: StartIntent): boolean {
+  const planning = run.action?.planning, refused = planning?.sessionRefusal;
+  return intent.mode === 'retry' && !!run.flow?.lead && run.action?.token === intent.token && !!planning?.fallback
+    && refused?.kind === 'session_unavailable' && refused.notStarted === true && refused.job === planning.fallback;
+}
+async function dispatchClaimedWriter(run: AutopilotRun, intent: StartIntent): Promise<{ jobs: string[] }> {
+  const action = run.action!;
+  if (!await projectClaimLease(run, action, 'read')) throw new Error('自动修正缺少项目领取，未启动。');
+  const current = currentLeadCapsule(run.flow!.lead!);
+  const files = await loadHandoffFiles(run.repo);
+  const cap = files.capsules.find(item => item.rel === current.rel);
+  const task = files.specs.find(item => item.rel === `docs/tasks/${run.taskId}.md`);
+  const row = parseTaskList(files.listText ?? '').find(item => item.id === run.taskId);
+  const taskMeta = task && contractMetadata(task.text);
+  if (current.fingerprint !== action.planning!.capsule || !cap || capsuleFingerprint(cap.text) !== current.fingerprint
+    || contractMetadata(cap.text).dispatch_state !== 'CLAIMED' || taskMeta?.status !== 'IN_PROGRESS' || row?.status !== 'IN_PROGRESS'
+    || taskMeta?.current_attempt !== current.attempt) throw new Error('规划启动制品或指针已变化，未启动。');
+  const capsule = { ...current, text: cap.text, fingerprint: capsuleFingerprint(cap.text), anchors: [...current.anchors] };
+  const snapshot = await preparePlanningSnapshot(run.repo, run.base, capsule);
+  const stateFiles = ['docs/.planning-transaction.json', 'docs/.lock/owner.json'];
+  let stateEvidence: string | undefined;
+  const verifiedPlanningState = async () => {
+    const evidence: string[] = [];
+    for (const rel of stateFiles) {
+      const file = join(run.repo, rel), info = await lstat(file);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > 16 * 1024 * 1024
+        || await realpath(file) !== file || (await git(run.repo, ['ls-files', '--', rel])).trim()) throw new Error('平台状态文件身份无效，未派发。');
+      evidence.push(await readFile(file, 'utf8'));
+    }
+    if (!matchesHeldLock(join(run.repo, stateFiles[1]), evidence[1])) throw new Error('项目锁持有者不符，未派发。');
+    const journal = JSON.parse(evidence[0]);
+    if (journal.lease?.action !== action.token || journal.lease?.state !== 'starting'
+      || !await projectClaimLease(run, action, 'read')) throw new Error('平台事务领取归属不符，未派发。');
+    const candidate = action.planning!.candidate;
+    await readAutopilotPatch(run, candidate);
+    if (await captureAutopilotPatch(run, 'writer') !== candidate) throw new Error('纠偏候选补丁已变化，未派发。');
+    const next = JSON.stringify(evidence);
+    if (stateEvidence !== undefined && stateEvidence !== next) throw new Error('平台状态内容已变化，未派发。');
+    stateEvidence = next;
+    return stateFiles;
+  };
+  const dir = join(paths().cache, 'plan-prompts');
+  await mkdir(dir, { recursive: true });
+  const file = join(dir, `${safeName(run.taskId)}-${safeName(intent.token)}.md`);
+  try {
+    await writeAtomic(file, cap.text);
+    const jobs = await dispatch(file, {
+      who: [...run.who], project: run.project, base: run.base, kind: '实现', title: `${run.taskId} 纠偏`,
+      summary: '按已经发布的纠偏执行说明继续这一轮。', ro: run.ro, expectedNetwork: run.network,
+      dirtyAllow: [capsule.rel], plan: { taskId: run.taskId, spec: run.spec },
+      verifiedPlanningState,
+      capsule: { rel: capsule.rel, fingerprint: capsule.fingerprint, anchors: capsule.anchors, snapshot },
+      autopilot: { run: run.id, token: intent.token }, autopilotRole: 'writer',
+    });
+    return { jobs: jobs.map(job => job.id) };
+  } finally { await rm(file, { force: true }); }
+}
 //
 // 续接和群、小队走同一个共用入口：先过 wakeGate，过了才叫醒；并发额度和叫醒在同一把派活锁里，
 // 中间不会被别的派活抢走名额（评审第 1 条）。
 // 令牌在真正叫醒之后才写进任务记录：只预留、没叫醒时记录里还是上一轮的令牌，
 // 崩溃恢复不会把旧一轮的结果认成新一轮（评审第 5 条）。
-const startByDispatch: NonNullable<AutopilotDeps['start']> = async intent => {
+export const startByDispatch: NonNullable<AutopilotDeps['start']> = async intent => {
   const run = await readAutopilot(intent.run);
-  if (run.flow && intent.mode !== 'continue') return { jobs: await startFlowWriter(run, run.action!) };
   if (intent.mode === 'continue') {
     if (run.flow) {
       const target = await assertAutopilotWorktree(run, 'writer');
@@ -178,6 +245,11 @@ const startByDispatch: NonNullable<AutopilotDeps['start']> = async intent => {
       return { jobs: ready.map(item => item.job.id) };
     });
   }
+  // 只有正常纠偏已经留下项目领取、回退来源和“会话不可续接且尚未启动”的证据时，才派一个新写手。
+  // 普通初派、原会话续跑、未知启动状态都不走这里。
+  if (structuredClaimedFallback(run, intent)) return dispatchClaimedWriter(run, intent);
+  // 走到这里已经排除了 continue（上面整段处理完了），剩下的 flow 运行都交给副本写手。
+  if (run.flow) return { jobs: await startFlowWriter(run, run.action!) };
   const jobs = await planDispatch({
     project: intent.project, taskId: intent.taskId, who: intent.who,
     ...(intent.ro ? { ro: true } : {}),
@@ -187,7 +259,7 @@ const startByDispatch: NonNullable<AutopilotDeps['start']> = async intent => {
   return { jobs: jobs.map(job => job.id) };
 };
 // 认领证据：任务记录里带着同一个令牌的活，就是这一枪派出去的。
-const findInJobs: NonNullable<AutopilotDeps['find']> = async (_run, action) => {
+export const findInJobs: NonNullable<AutopilotDeps['find']> = async (_run, action) => {
   const names = await readdir(paths().jobs).catch(error => { if (hasCode(error, 'ENOENT')) return []; throw error; });
   const found: string[] = [];
   for (const name of names) {
@@ -406,6 +478,10 @@ const diagnoseByJobs: NonNullable<AutopilotDeps['diagnose']> = async jobs => {
 };
 
 const depsOf = (deps: AutopilotDeps) => ({
+  writerHandoffReady: true as const,
+  ...(deps.flow?.correction && deps.start && deps.find ? { correctionReady: true as const } : {}),
+  ...(deps.offlineWriterHandoff && deps.start && deps.find ? { offlineWriterHandoffReady: true as const } : {}),
+  ...(deps.offlinePlanningStart && deps.offlinePlanningResume && deps.start && deps.find ? { offlinePlanningResumeReady: true as const } : {}),
   start: deps.start ?? startByDispatch,
   find: deps.find ?? findInJobs,
   inspect: deps.inspect ?? inspectJobs,
@@ -434,9 +510,25 @@ const allJobs = (run: AutopilotRun): string[] => [...new Set([
 // 两个推进器（哪怕在两个进程里）不可能同时走进来，后进来的会先看到前一个已经写好的任务号，于是认领而不是重派。
 export async function stepAutopilot(id: string, deps: AutopilotDeps = {}): Promise<'ended' | 'waiting' | 'acted' | 'idle'> {
   const first = await readAutopilot(id);
-  if (isEndedState(first.state)) return 'ended';
+  if (isEndedState(first.state)) {
+    if (first.flow?.lead) {
+      await recoverEndedProjectClaim(first);
+      const { finalizeSplitParent, prepareSplitJoinReview } = await import('./split-join.ts');
+      const joined = await finalizeSplitParent(first.id);
+      if (!joined && deps.flow?.splitJoin && await prepareSplitJoinReview(first.id)) return 'acted';
+    }
+    if (first.offlineQueue && deps.offlineQueueExecution && deps.start && deps.find && deps.stopJob) {
+      const { finalizeOfflineQueueRun } = await import('./offline-queue.ts');
+      // 未核对证据仍保留未结预留；冷重读只补审计，不启动或释放预算。
+      await finalizeOfflineQueueRun({ mode: 'offline_fixture', run: id }).catch(() => undefined);
+    }
+    return 'ended';
+  }
+  if (first.offlineQueue && (!deps.offlineQueueExecution || !deps.start || !deps.find || !deps.stopJob)) throw new Error('离线队列登记不能启动执行者；真实队列仍关闭。');
   return withLock(actionLockDir(id), async () => {
-    let run = await readAutopilot(id);          // 权威状态：锁内重读，不信锁外看到的
+    let run = await readAutopilot(id);
+    if (run.action?.planning) await projectClaimLease(run, run.action, 'read');
+    if (run.offlineQueue) return stepOfflineQueue(run, deps); // 权威状态：锁内重读，不信锁外看到的
     if (run.flow && run.state === 'recovering' && !run.action) {
       run = await updateAutopilot(id, current => {
         current.state = current.nextPrompt ? 'executing' : current.flow!.candidate ? 'reviewing' : current.nodes.every(n => n.state === 'passed') ? 'verifying' : 'executing';
@@ -447,7 +539,7 @@ export async function stepAutopilot(id: string, deps: AutopilotDeps = {}): Promi
     const limit = exceededBudget(run);
     // 已经预占的动作要让它走完：尝试次数正好用尽时，最后那一枪已经算进预算里了，卡在这里会把它的结果白丢一次。
     // 下一次进来没有待确认动作，就在上面这行收尾——"最后一次已预占"和"不许再开新的"是两件事（评审第 2 条）。
-    if (limit && !(limit === 'attempts' && (run.action || run.flow && run.state === 'verifying'))) return exhaust(id, limit, deps);
+    if (limit && !(limit === 'nodes' && run.splitExecution) && !(limit === 'attempts' && (run.action || run.flow && run.state === 'verifying'))) return exhaust(id, limit, deps);
     if (run.action) {
       if (run.flow && run.action.phase === 'review') return stepFlowReview(id, depsOf(deps), deps.flow);
       // 待确认的动作分两种：写手在干，或故障诊断 AI 在工作。两者的认领方式一样，收尾方式不同。
@@ -467,10 +559,103 @@ export async function stepAutopilot(id: string, deps: AutopilotDeps = {}): Promi
 }
 
 // 预算用完：先按令牌把可能已经派出去、只是还没记上号的活认领出来停掉，再转 needs_owner。
+// 独立受控离线入口，绝不落到dispatchFlow/生产模型路径。
+async function stepOfflineQueue(run: AutopilotRun, deps: AutopilotDeps): Promise<'acted' | 'waiting' | 'ended'> {
+  if (!deps.offlineQueueExecution || !deps.start || !deps.find || !deps.stopJob) throw new Error('离线队列替身依赖不完整。');
+  const { offlineQueuePermit } = await import('./offline-queue.ts');
+  const end = async (budget: boolean) => {
+    const fresh = await readAutopilot(run.id), a = fresh.action;
+    const found = a ? await deps.find!(fresh, a).catch(() => null) : null;
+    const target = a ? await assertAutopilotWorktree(fresh, 'writer').catch(() => null) : null;
+    let unverified = false;
+    const verified: string[] = [];
+    for (const id of new Set([...(a?.jobs ?? []), ...(found ?? [])])) {
+      const job = await readJob(id).catch(() => null);
+      if (!a || !target || !job || job.id !== id || job.autopilot?.run !== fresh.id || job.autopilot.token !== a.token
+        || job.autopilotRole !== 'writer' || job.project !== fresh.project || job.repo !== fresh.repo
+        || job.worktree !== target.worktree || selectOf(job) !== fresh.who[0]) { unverified = true; continue; }
+      verified.push(id);
+      if (['queued', 'running'].includes(job.state)) {
+        try { await deps.stopJob!(id); } catch { unverified = true; }
+      }
+    }
+    const terminal = await Promise.all(verified.map(id => readJob(id).catch(() => null)));
+    const settled = terminal.length > 0 && terminal.every(j => j && !['queued', 'running'].includes(j.state));
+    let patch: string | undefined;
+    if (settled) try { patch = await captureAutopilotPatch(fresh, 'writer'); } catch { /* 原job/report/usage仍保留 */ }
+    const usage = await usageOfJobs(verified).catch(() => undefined);
+    await updateAutopilot(run.id, r => {
+      if (isEndedState(r.state)) return;
+      if (a && r.action?.token === a.token) {
+        const attempt = r.attempts.find(x => x.token === a.token);
+        if (attempt) {
+          attempt.jobs = verified;
+          attempt.outcome = patch ? terminal.every(j => j?.state === 'done') ? 'done' : 'failed' : 'blocked';
+          if (patch) attempt.patch = patch;
+        }
+        recordUsage(r, a, usage);
+      }
+      if (budget) advance(r, { kind: 'budget', limit: 'minutes' });
+      else advance(r, { kind: 'owner', code: 'owner_requested', note: '离线队列执行已结束或准入证据变化；未自动续跑。' });
+      if (unverified) r.ownerNote = '收尾仅停止已核对归属的任务；未知或外来记录未停止，请核对登记证据。';
+    });
+    const { finalizeOfflineQueueRun } = await import('./offline-queue.ts');
+    await finalizeOfflineQueueRun({ mode: 'offline_fixture', run: run.id }).catch(() => undefined);
+    return 'ended' as const;
+  };
+  let permit: Awaited<ReturnType<typeof offlineQueuePermit>>;
+  try { permit = await offlineQueuePermit(run, deps.now?.() ?? Date.now()); }
+  catch { return end(false); }
+  if ((deps.now?.() ?? Date.now()) >= permit.deadline) return end(true);
+  checkChoice((await readSettings()).workers, selection(run.who[0]));
+  if (!run.action) {
+    run = await updateAutopilot(run.id, r => {
+      if (r.action || r.attempts.length || r.attemptCount) throw new Error('离线执行尝试已存在。');
+      const action: AutopilotAction = { token: permit.token, node: r.taskId, attempt: 1, at: permit.at, phase: 'execute' };
+      r.action = action; r.attemptCount = 1; r.nodes[0].attempts = 1; r.nodes[0].state = 'running'; r.state = 'executing';
+      r.attempts.push({ token: action.token, node: action.node, attempt: 1, at: action.at });
+    });
+  }
+  const action = run.action!;
+  if (action.token !== permit.token) throw new Error('离线执行令牌不一致。');
+  let jobs = await deps.find(run, action);
+  if (!jobs?.length) {
+    if (permit.starting) return end(false);
+    await prepareAutopilotWorktree(run, 'writer', run.flow!.accepted);
+    run = await readAutopilot(run.id);
+    permit = await offlineQueuePermit(run, deps.now?.() ?? Date.now(), true);
+    if ((deps.now?.() ?? Date.now()) >= permit.deadline) return end(true);
+    checkChoice((await readSettings()).workers, selection(run.who[0]));
+    const controller = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        deps.start({ run: run.id, token: action.token, project: run.project, taskId: run.taskId, who: run.who,
+          ro: false, node: action.node, attempt: 1, mode: 'execute', prompt: permit.capsule.text }, controller.signal),
+        new Promise<null>(resolve => { timer = setTimeout(() => { controller.abort(); resolve(null); }, Math.max(1, permit.deadline - (deps.now?.() ?? Date.now()))); }),
+      ]);
+      if (!result) return end(true);
+      if (result.refusal) return end(false);
+      jobs = result.jobs;
+    } catch (error) {
+      if (controller.signal.aborted) return end(true);
+      throw error; // 未取消的未知异常仍保留starting，不能猜成从未启动。
+    } finally { if (timer) clearTimeout(timer); }
+  }
+  if (!jobs || jobs.length !== 1) return end(false);
+  const target = await assertAutopilotWorktree(run, 'writer'), job = await readJob(jobs[0]);
+  if (job.autopilot?.run !== run.id || job.autopilot.token !== action.token || job.autopilotRole !== 'writer'
+    || job.project !== run.project || job.repo !== run.repo || job.worktree !== target.worktree || selectOf(job) !== run.who[0]) return end(false);
+  await updateAutopilot(run.id, r => { if (r.action?.token !== action.token) throw new Error('离线动作已变化。');
+    r.action.jobs = jobs!; r.attempts.find(a => a.token === action.token)!.jobs = jobs!; });
+  if (['queued', 'running'].includes(job.state)) return 'waiting';
+  return end(false);
+}
+
 // 认领放在动作锁里，所以不会和正在派活的那一步打对台。
 async function exhaust(id: string, limit: BudgetLimit, deps: AutopilotDeps): Promise<'ended'> {
   const runner = depsOf(deps);
   const run = await readAutopilot(id);
+  if(run.splitExecution){const {stopSplitExecutionJobs}=await import('./split-execution.ts');await stopSplitExecutionJobs(run,runner.stopJob);}
   const jobs = new Set(allJobs(run));
   if (run.action && !run.action.jobs?.length) {
     const found = await runner.find(run, run.action).catch(() => null);
@@ -574,11 +759,12 @@ async function startAction(id: string, action: AutopilotAction, deps: AutopilotD
       });
     }
   }
+    const boundedPrompt = run.flow?.lead && action.mode === 'continue' ? currentLeadCapsule(run.flow.lead).text : action.prompt;
     const { jobs } = await runner.start({
       run: id, token: action.token, project: run.project, taskId: run.taskId, who: run.who, ro: run.ro,
       node: action.node, attempt: action.attempt,
       ...(action.mode ? { mode: action.mode } : {}),
-      ...(action.prompt ? { prompt: action.prompt } : {}),
+      ...(boundedPrompt ? { prompt: boundedPrompt } : {}),
       ...(previous?.length ? { previous: [...previous] } : {}),
       ...(rounds?.length ? { rounds } : {}),
     });
@@ -610,6 +796,8 @@ async function recover(id: string, deps: AutopilotDeps): Promise<'ended' | 'wait
   const action = run.action;
   if (!action) return 'idle';                                   // 别人刚刚收完尾
   if (isEndedState(run.state)) return 'ended';                  // 收了：过期的动作再也不许派活
+  if (action.planning) return startPlanningAction(run, action, deps);
+  if (action.handoff) return startWriterHandoff(run, action, deps);
   if (action.mode === 'continue') return recoverContinue(id, action, deps);
   let jobs = action.jobs?.length ? action.jobs : undefined;
   if (!jobs) {
@@ -622,6 +810,252 @@ async function recover(id: string, deps: AutopilotDeps): Promise<'ended' | 'wait
   if (state === 'running') return 'waiting';
   await settle(id, action, jobs, state === 'failed' ? 'failed' : 'done', deps);
   return 'acted';
+}
+
+// 只消费显式离线预留。starting无证据不能推断从未启动：保守停止，绝不重发。
+async function startWriterHandoff(run: AutopilotRun, action: AutopilotAction, deps: AutopilotDeps): Promise<'acted' | 'waiting' | 'ended'> {
+  if (!run.writerQueue?.configured && (!deps.offlineWriterHandoff || !deps.start || !deps.find)) throw new Error('写手切换缺少显式候选授权。');
+  const runner=depsOf(deps);
+  const previous = await readJob(action.handoff!.previous);
+  if (run.network || previous.network) throw new Error('联网任务的外部副作用无法确认，禁止换人。');
+  const h = action.handoff!, capsule = await assertLeadOrigin(run);
+  if (capsule.fingerprint !== h.capsule) throw new Error('换人胶囊已变化。');
+  let jobs = await runner.find(run, action);
+  if (!jobs?.length) {
+    if (h.stage !== 'prepared') {
+      await updateAutopilot(run.id, r => { if (r.action?.token === action.token) advance(r, { kind: 'owner', code: 'resume_unverified', note: '写手切换启动事实不明，未重复派发。' }); }); return 'ended';
+    }
+    if (!await endedPlanningProcess(run, h.previous) || await captureAutopilotPatch(run, 'writer') !== h.candidate) throw new Error('原写手退出或空候选证据已变化。');
+    const limit = dispatchBudget(run); if (limit) return exhaust(run.id, limit, deps);
+    checkChoice((await readSettings()).workers, selection(run.who[0]));
+    await updateAutopilot(run.id, async r => { if (r.action?.token !== action.token || !r.action.handoff || isEndedState(r.state)) throw new Error('换人令牌已变化。');
+      if (r.network || (await readJob(h.previous)).network) throw new Error('联网任务的外部副作用无法确认，禁止换人。');
+      const settings=await readSettings();if(settings.networkAllowed)throw new Error('网络设置已变化，未启动候选写手。');
+      checkChoice(settings.workers, selection(r.who[0]));checkChoice(settings.workers,selection(r.flow!.reviewer));r.action.handoff.stage = 'starting'; });
+    const started = await runner.start({ run: run.id, token: action.token, project: run.project, taskId: run.taskId, who: run.who,
+      ro: run.ro, node: action.node, attempt: action.attempt, mode: 'execute', prompt: capsule.text });
+    if (started.refusal) throw new Error('写手切换未获得启动证据。'); jobs = started.jobs;
+  }
+  const writer = await assertAutopilotWorktree(run, 'writer');
+  if (!jobs?.length || jobs.length !== 1 || jobs[0] === h.previous) throw new Error('换人任务证据无效。');
+  const job = await readJob(jobs[0]);
+  if (job.autopilot?.run !== run.id || job.autopilot.token !== action.token || job.autopilotRole !== 'writer'
+    || job.network || job.project !== run.project || job.repo !== run.repo || job.worktree !== writer.worktree || selectOf(job) !== run.who[0]) throw new Error('换人任务归属无效。');
+  await updateAutopilot(run.id, r => { if (r.action?.token !== action.token || !r.action.handoff || isEndedState(r.state)) throw new Error('换人登记已变化。');
+    r.action.jobs = jobs!; r.action.handoff.stage = 'started'; r.attempts.find(a => a.token === action.token)!.jobs = jobs!; });
+  const state = await inspectJobs(jobs);
+  if (state === 'running') return 'waiting';
+  await settle(run.id, action, jobs, state === 'failed' ? 'failed' : 'done', deps); return 'acted';
+}
+
+async function endedPlanningProcess(run: AutopilotRun, id: string): Promise<boolean> {
+  const job = await readJob(id);
+  return job.autopilot?.run === run.id && job.autopilotRole === 'writer' && job.project === run.project && job.repo === run.repo
+    && job.autopilot.token === run.attempts.filter(a => a.jobs?.includes(id)).at(-1)?.token
+    && job.state === 'failed' && job.termination === 'process_error' && !job.stopRequested
+    && typeof job.exit === 'number' && Number.isInteger(job.exit) && job.exit !== 0 && !!job.ended
+    && Number.isInteger(job.pid) && job.pid! > 0
+    && !stillRunning(job.pid, job.pidSince, leftBy(job)) && !stillRunning(job.workerPid, job.workerSince, leftBy(job))
+    && !stillRunning(job.setupPid, job.setupSince, leftBy(job)) && !stillRunning(job.queuedBy, job.queuedSince, leftBy(job));
+}
+async function startPlanningAction(run: AutopilotRun, action: AutopilotAction, deps: AutopilotDeps): Promise<'acted' | 'ended' | 'waiting'> {
+  if ((!deps.offlinePlanningStart && !deps.flow?.correction) || !deps.start || !deps.find) throw new Error('规划启动仅接受显式离线替身或完整发布执行适配器，真实启动仍关闭。');
+  // 与CLAIMED发布共用项目锁，原action锁已由调用方持有；不创建另一套领取令牌。
+  return withLock(join(run.repo, 'docs'), () => startPlanningActionLocked(run, action, deps), ACTION_LOCK_WAIT_MS);
+}
+async function startPlanningActionLocked(run: AutopilotRun, action: AutopilotAction, deps: AutopilotDeps): Promise<'acted' | 'ended' | 'waiting'> {
+  if ((!deps.offlinePlanningStart && !deps.flow?.correction) || !deps.start || !deps.find) throw new Error('规划启动仅接受显式离线替身或完整发布执行适配器，真实启动仍关闭。');
+  const normal = !!deps.flow?.correction;
+  const resumeEnabled = normal || !!deps.offlinePlanningResume, fallbackEnabled = normal || !!deps.offlinePlanningFallback;
+  const backoffEnabled = normal || !!deps.offlinePlanningBackoff, recoveryEnabled = normal || !!deps.offlinePlanningRecovery;
+  const p = action.planning!, current = currentLeadCapsule(run.flow!.lead!);
+  const assertSource = async () => {
+    const files = await loadHandoffFiles(run.repo), cap = files.capsules.find(c => c.rel === current.rel);
+    const task = files.specs.find(s => s.rel === `docs/tasks/${run.taskId}.md`);
+    const row = parseTaskList(files.listText ?? '').find(r => r.id === run.taskId);
+    const taskMeta = task && contractMetadata(task.text);
+    if (!cap || !task || capsuleFingerprint(cap.text) !== p.capsule || contractMetadata(cap.text).dispatch_state !== 'CLAIMED'
+      || taskHeading(task.text).id !== run.taskId || taskMeta?.status !== 'IN_PROGRESS' || row?.status !== 'IN_PROGRESS'
+      || taskMeta.current_attempt !== current.attempt || row.attempt !== current.attempt) {
+      throw new Error('规划启动制品或指针已变化，未启动。');
+    }
+  };
+  await assertSource();
+  const found = await deps.find(run, action);
+  // find是外部等待，不能将等待前的来源快照当成当前准入。
+  await assertSource();
+  const owned = await projectClaimLease(run, action, 'read');
+  if (normal && !owned) throw new Error('自动修正缺少项目领取，未启动。');
+  let jobs = found;
+  if (!jobs?.length) {
+    if (p.stage !== 'prepared') {
+      await updateAutopilot(run.id, r => { if (r.action?.token === action.token) advance(r, { kind: 'owner', code: 'resume_unverified', note: '规划启动事实不明，未重复启动。' }); });
+      return 'ended';
+    }
+    const limit = dispatchBudget(run);
+    if (limit) return exhaust(run.id, limit, deps);
+    if (p.retry) {
+      if (!backoffEnabled) throw new Error('规划退避只接受显式离线适配器。');
+      if ((deps.now?.() ?? Date.now()) < Date.parse(p.retry.until)) return 'waiting';
+    }
+    let rounds: { job: string; round: number }[] | undefined;
+    let fallback: string | undefined;
+    if (p.restart) {
+      if (!recoveryEnabled || !resumeEnabled || !fallbackEnabled) throw new Error('规划恢复只接受显式离线适配器。');
+      if ((deps.now?.() ?? Date.now()) < Date.parse(p.restart.until)) return 'waiting';
+      if (!await endedPlanningProcess(run, p.restart.job)) throw new Error('原进程退出证据已变化，未恢复。');
+      await readAutopilotPatch(run, p.candidate);
+      if (await captureAutopilotPatch(run, 'writer') !== p.candidate) throw new Error('恢复候选补丁已变化，未恢复。');
+      fallback = p.restart.job;
+    } else if (resumeEnabled) {
+      const prior = run.attempts.filter(a => a.node === action.node && a.attempt < action.attempt).at(-1);
+      if (prior?.jobs?.length !== 1) throw new Error('原会话任务证据不完整，未续跑。');
+      const job = await readJob(prior.jobs[0]), writer = await assertAutopilotWorktree(run, 'writer');
+      // capture会保存同hash快照，必须先核对既存证据，不能用现场重建掩盖损坏。
+      if (fallbackEnabled) await readAutopilotPatch(run, p.candidate);
+      if (job.autopilot?.run !== run.id || job.autopilot.token !== prior.token || job.autopilotRole !== 'writer'
+        || job.repo !== run.repo || job.project !== run.project || job.worktree !== writer.worktree
+        || !['done', 'failed'].includes(job.state) || job.stopRequested || job.termination
+        || await captureAutopilotPatch(run, 'writer') !== p.candidate) throw new Error('原会话或候选补丁已变化，未续跑。');
+      if (normal && p.fallback) {
+        if (p.fallback !== job.id) throw new Error('会话回退来源已变化。');
+        fallback = job.id;
+      } else {
+      const saved = await rememberSession(job);
+      if (!saved.session) {
+        if (normal) {
+          await updateAutopilot(run.id, r => {
+            if (r.action?.token !== action.token) throw new Error('规划启动令牌已变化。');
+            advance(r, { kind: 'owner', code: 'resume_unverified', note: '原写手会话缺失，已保留新规划和原副本，请主人接手。' });
+          });
+          await recoverEndedProjectClaimLocked(await readAutopilot(run.id));
+          return 'ended';
+        }
+        if (!fallbackEnabled) throw new Error('原会话缺失，未续跑。');
+        fallback = job.id;
+      } else rounds = [{ job: job.id, round: (saved.resume?.round ?? 1) + 1 }];
+      }
+    }
+    try { await projectClaimLease(run, action, 'prepared'); }
+    catch (error) {
+      if (!hasCode(error, 'PROJECT_CLAIM_START_UNKNOWN')) throw error;
+      await updateAutopilot(run.id, r => { if (r.action?.token === action.token) advance(r, { kind: 'owner', code: 'resume_unverified', note: '项目领取已记录启动意图，原任务证据不明；保留归属与预算，未重新启动。' }); });
+      return 'ended';
+    }
+    let admitted = false;
+    await updateAutopilot(run.id, async r => {
+      await assertSource();
+      if (r.action?.token !== action.token || r.action.planning?.stage !== 'prepared' || isEndedState(r.state)) throw new Error('规划启动令牌已变化。');
+      if (normal) {
+        const limit = dispatchBudget(r);
+        if (limit) { advance(r, { kind:'budget', limit }); return; }
+        try {
+          const policy = (await readSettings()).workers;
+          checkChoice(policy, selection(r.who[0])); checkChoice(policy, selection(r.flow!.reviewer));
+        } catch {
+          advance(r, { kind:'owner', code:'owner_requested', note:'当前选手政策不允许自动修正所需的写手或独立审查者；未启动新任务。' }); return;
+        }
+      }
+      await projectClaimLease(r, r.action, 'starting');
+      r.action.planning.stage = 'starting';
+      if (rounds) r.action.resume = rounds;
+      if (fallback) r.action.planning.fallback = fallback;
+      admitted = true;
+    });
+    if (!admitted) { await recoverEndedProjectClaimLocked(await readAutopilot(run.id)); return 'ended'; }
+    const result = await deps.start({ run: run.id, token: action.token, project: run.project, taskId: run.taskId,
+      who: run.who, ro: run.ro, node: action.node, attempt: action.attempt, mode: fallback ? 'retry' : 'continue', prompt: current.text,
+      ...(rounds ? { previous: rounds.map(r => r.job), rounds } : fallback ? { previous: [fallback] } : {}) });
+    if (result.refusal !== undefined) {
+      const r = result.refusal;
+      if (normal && r.kind === 'session_unavailable') {
+        if (result.jobs.length || r.run !== run.id || r.token !== action.token || r.notStarted !== true
+          || !rounds || rounds.length !== 1 || fallback || p.fallback) throw new Error('会话拒绝未证明原续接尚未启动，未回退。');
+        const refused = await readAutopilot(run.id);
+        await projectClaimLease(refused, refused.action!, 'refused', [], r);
+        await updateAutopilot(run.id, saved => {
+          if (saved.action?.token !== action.token || saved.action.planning?.stage !== 'starting'
+            || saved.action.resume?.length !== 1 || saved.action.resume[0].job !== rounds![0].job || isEndedState(saved.state)) throw new Error('会话回退登记已变化。');
+          saved.action.planning.stage = 'prepared'; saved.action.planning.fallback = rounds![0].job;
+          saved.action.planning.sessionRefusal = {kind:'session_unavailable',job:rounds![0].job,notStarted:true}; delete saved.action.resume;
+        });
+        return 'waiting';
+      }
+      if (!backoffEnabled || result.jobs.length || r.run !== run.id || r.token !== action.token
+        || r.kind !== 'rate_limited' || r.notStarted !== true) throw new Error('规划启动拒绝证据无效，未重派。');
+      const refusedRun = await readAutopilot(run.id);
+      await projectClaimLease(refusedRun, refusedRun.action!, 'refused', [], r);
+      await updateAutopilot(run.id, saved => {
+        if (saved.action?.token !== action.token || saved.action.planning?.stage !== 'starting' || isEndedState(saved.state)) throw new Error('规划退避令牌已变化。');
+        if (saved.action.planning.retry) { advance(saved, { kind: 'owner', code: 'owner_requested', note: '离线规划启动再次限流，重试上限已到，未继续派发。' }); return; }
+        saved.action.planning.retry = { count: 1, until: new Date((deps.now?.() ?? Date.now()) + 1000).toISOString() };
+        saved.action.planning.stage = 'prepared';
+        delete saved.action.resume;
+      });
+      if (p.retry) await recoverEndedProjectClaimLocked(await readAutopilot(run.id));
+      return p.retry ? 'ended' : 'waiting';
+    }
+    jobs = result.jobs;
+  }
+  if (!jobs?.length || new Set(jobs).size !== jobs.length) throw new Error('规划启动证据缺失。');
+  for (const id of jobs) {
+    const job = await readJob(id);
+    if (job.autopilot?.run !== run.id || job.autopilot.token !== action.token || job.autopilotRole !== 'writer'
+      || job.project !== run.project || job.repo !== run.repo) throw new Error('规划启动任务归属不符。');
+    const stored = (await readAutopilot(run.id)).action, expected = stored?.resume;
+    if (stored?.planning?.fallback) {
+      const writer = await assertAutopilotWorktree(run, 'writer');
+      if (!resumeEnabled || !fallbackEnabled || jobs.length !== 1
+        || id === stored.planning.fallback || job.worktree !== writer.worktree || selectOf(job) !== run.who[0]) throw new Error('规划回退任务证据不符。');
+    } else if (resumeEnabled && (!expected || expected.length !== 1 || jobs.length !== 1
+      || expected[0].job !== id || job.resume?.round !== expected[0].round || !job.session)) throw new Error('原会话续跑轮次证据不符。');
+  }
+  const claimedRun = await readAutopilot(run.id);
+  await projectClaimLease(claimedRun, claimedRun.action!, 'running', jobs);
+  await updateAutopilot(run.id, r => {
+    if (r.action?.token !== action.token || !r.action.planning || isEndedState(r.state)) throw new Error('规划启动登记已经失效。');
+    r.action.jobs = jobs!; r.action.planning.stage = 'started';
+    const attempt = r.attempts.find(a => a.token === action.token)!; attempt.jobs = jobs!;
+  });
+  const state = await inspectJobs(jobs);
+  if (state === 'running') return 'waiting';
+  let patch: string | undefined;
+  try { patch = await captureAutopilotPatch(await readAutopilot(run.id), 'writer'); } catch { /* 原成果保留，不能声称已核对 */ }
+  const usage = await depsOf(deps).usage(jobs).catch(() => undefined);
+  const finished = await readAutopilot(run.id);
+  const recover = recoveryEnabled && resumeEnabled && fallbackEnabled
+    && state === 'failed' && patch === p.candidate && jobs.length === 1
+    && canRetry(finished, action.node) && !dispatchBudget(finished) && await endedPlanningProcess(finished, jobs[0]);
+  let restarted = false;
+  await updateAutopilot(run.id, r => {
+    if (isEndedState(r.state) || r.action?.token !== action.token || !r.action.planning) throw new Error('规划收尾令牌已经失效。');
+    const attempt = r.attempts.find(a => a.token === action.token)!;
+    attempt.jobs = jobs!; attempt.outcome = patch ? state === 'done' ? 'done' : 'failed' : 'blocked';
+    if (patch) {
+      attempt.patch = patch;
+      r.flow!.candidate = { hash: patch, node: action.node, jobs: jobs! };
+    }
+    recordUsage(r, action, usage);
+    const node = r.nodes.find(n => n.id === action.node)!;
+    if (recover && canRetry(r, action.node) && !dispatchBudget(r)) {
+      const at = new Date().toISOString(), token = newToken();
+      node.retries++; node.attempts++; node.state = 'running'; r.attemptCount++;
+      r.action = { token, node: action.node, attempt: node.attempts, at, phase: 'execute', mode: 'continue', prompt: action.prompt,
+        planning: { review: p.review, candidate: p.candidate, capsule: p.capsule, stage: 'prepared',
+          restart: { job: jobs![0], until: new Date(Math.max(Date.parse(at), deps.now?.() ?? Date.now()) + 1000).toISOString() } } };
+      r.attempts.push({ node: action.node, attempt: node.attempts, token, at }); delete r.flow!.candidate;
+      restarted = true;
+      return;
+    }
+    node.state = state === 'done' && patch ? 'running' : 'failed';
+    if (normal && state === 'done' && patch) { delete r.action; r.state='reviewing'; return; }
+    advance(r, { kind: 'owner', code: 'owner_requested', note: !patch
+      ? '离线规划执行已结束，补丁快照无法核对；原任务和报告保留，未启动下一轮。'
+      : state === 'done' ? '离线规划执行完成，成果快照与任务记录已保存，尚未接受；未启动下一轮。'
+        : '离线规划执行失败，成果快照与任务记录已保存；未重派或启动下一轮。' });
+  });
+  await projectClaimLease(run, { ...action, planning: { ...p, stage: 'started' } }, 'ended', jobs);
+  return restarted || normal && state === 'done' && !!patch ? 'acted' : 'ended';
 }
 
 // 续接的崩溃恢复（评审第 5 条）：令牌先后不能当证据——令牌在叫醒前就换掉时，"还没叫醒"和"叫醒了丢了结果"长得一样。
@@ -1013,31 +1447,49 @@ export async function runAutopilot(id: string, deps: AutopilotDeps = {}): Promis
   const onStop = () => { stopping = true; };
   process.on('SIGTERM', onStop); process.on('SIGINT', onStop);
   const clock = deps.now ?? Date.now;
+  const leaseToken = newToken(), declined = Symbol('engine lease not owned');
+  let owned = false;
   try {
     // 执行权在登记锁里复核并领取：先读后写会留下"两个进程都看到没有推进器、各写各的 pid"的窗口，
     // 所以"看有没有活的推进器"和"把 pid 写成自己"必须在同一次锁内改写里做完。
     const claim: { ok: boolean; taken: boolean } = { ok: false, taken: false };
     await updateAutopilot(id, run => {
-      if (!isActiveState(run.state)) return;
-      if (engineAlive(run) && run.pid !== process.pid) { claim.taken = true; return; }
+      if (!isActiveState(run.state)) throw declined;
+      const now = clock();
+      if (!Number.isFinite(now) || now < 0 || run.engineLease && now < run.engineLease.at) throw new Error('推进器租约时钟无效，未接管。');
+      if (engineAlive(run) && run.pid !== process.pid || run.engineLease && (engineAlive(run) || now < run.engineLease.until)) { claim.taken = true; throw declined; }
+      run.engineLease = { token: leaseToken, at: now, until: now + 30_000 };
       run.pid = process.pid;
       const since = processSince(process.pid);
       if (since === undefined) delete run.pidSince; else run.pidSince = since;
-      claim.ok = true;
-    });
+      claim.ok = true; owned = true;
+    }).catch(error => { if (error !== declined) throw error; });
     if (!claim.ok) {
       console.error(claim.taken ? '无人看守的推进进程已经在跑，这个进程退出。' : '无人看守已经停下，这个进程退出。');
       return;
     }
     let previous = clock();
     while (!stopping) {
+      let renewed = false;
+      await updateAutopilot(id, run => {
+        if (!isActiveState(run.state) || run.pid !== process.pid || run.engineLease?.token !== leaseToken) throw declined;
+        const now = clock();
+        if (!Number.isFinite(now) || now < run.engineLease.at) throw new Error('推进器租约时钟回退，未继续。');
+        run.engineLease = { token: leaseToken, at: now, until: now + 30_000 }; renewed = true;
+      }).catch(error => { if (error !== declined) throw error; });
+      if (!renewed) return;
       const elapsedBefore = (await readAutopilot(id)).elapsedSeconds;
-      const result = await stepAutopilot(id, deps);
-      if (result === 'ended') return;
+      let result = await stepAutopilot(id, deps);
+      if (result === 'ended') {
+        const final = await readAutopilot(id);
+        if (final.state === 'completed' && final.flow?.lead && await stepAutopilot(id,deps) !== 'ended') result = 'acted';
+        else return;
+      }
       const now = clock();
       // 运行时长按秒累计，扣掉电脑休眠（两次采样间隔超过一分钟就当睡过）。
       const gapMs = now - previous;
       await updateAutopilot(id, run => {
+        if (run.pid !== process.pid || run.engineLease?.token !== leaseToken) throw declined;
         if (!isActiveState(run.state)) return;
         if (gapMs > SLEEP_GAP_MS && !run.flow) run.sleeps += gapMs / 1000;
         else run.elapsedSeconds += Math.max(0, gapMs / 1000 - Math.max(0, run.elapsedSeconds - elapsedBefore));
@@ -1051,12 +1503,15 @@ export async function runAutopilot(id: string, deps: AutopilotDeps = {}): Promis
       // 刚做完一步：立刻再走一步（多半是"活干完了转交主人"这种收尾），但先让出一次事件循环。
       await sleep(0);
     }
+  } catch (error) {
+    if (error !== declined) throw error;
   } finally {
     process.off('SIGTERM', onStop); process.off('SIGINT', onStop);
     inProcess.delete(id);
     // 自己走完了就把进程号清掉：登记里不留一个已经不在的 pid。别人的 pid 一个字都不碰。
-    await updateAutopilot(id, run => {
-      if (run.pid === process.pid && isEndedState(run.state)) { delete run.pid; delete run.pidSince; }
+    if (owned) await updateAutopilot(id, run => {
+      if (run.pid !== process.pid || run.engineLease?.token !== leaseToken || !isEndedState(run.state)) throw declined;
+      delete run.pid; delete run.pidSince; delete run.engineLease;
     }).catch(() => {});
   }
 }
@@ -1090,12 +1545,21 @@ export async function resumeAutopilot(
   const now = await readAutopilot(id);
   if (!launched) {
     if (isEndedState(now.state)) throw new Error(`无人看守 ${id} 已经停在「${stateNames[now.state]}」，不用恢复。`);
-    throw new Error(`无人看守 ${id} 的推进器已经在跑（进程号 ${String(now.pid)}），不用恢复；用 xagents autopilot status ${id} 看进展。`);
+    if (engineAlive(now)) throw new Error(`无人看守 ${id} 的推进器已经在跑（进程号 ${String(now.pid)}），不用恢复；用 xagents autopilot status ${id} 看进展。`);
+    const until = engineRecoveryWaitUntil(now);
+    if (until !== undefined) throw new Error(`无人看守 ${id} 的推进进程不在，正在等待原执行权到期（${new Date(until).toISOString()}）；本次未启动，到期后运行 xagents autopilot resume ${id} 重试。`);
+    throw new Error(`无人看守 ${id} 本次未启动，登记已发生变化；用 xagents autopilot status ${id} 核对后再恢复。`);
   }
   return now;
 }
 
-// 叫起推进器。返回值：true 表示这次真的起了新进程，false 表示已经有推进器在跑或者登记已经结束。
+// 供正常恢复和状态显示共用；活owner不受租约期限影响，绝不据此抢占。
+export function engineRecoveryWaitUntil(run: AutopilotRun, now = Date.now()): number | undefined {
+  if (isEndedState(run.state) || engineAlive(run)) return undefined;
+  return run.engineLease && now < run.engineLease.until ? run.engineLease.until : undefined;
+}
+
+// 叫起推进器。true为实际启动；false为活owner、执行权尚未到期或登记已结束。
 // "有没有活的推进器"和"把 pid 记成新进程"在同一个登记锁里复核，不会两边各起一台。
 export async function launchAutopilotEngine(id: string): Promise<boolean> {
   const entry = await engineSnapshot(autopilotDir(id), 'autopilot-entry.ts');
@@ -1104,7 +1568,9 @@ export async function launchAutopilotEngine(id: string): Promise<boolean> {
   try {
     await updateAutopilot(id, async run => {
       if (!isActiveState(run.state)) return;
-      if (engineAlive(run)) return;
+      if (engineAlive(run) || run.engineLease && Date.now() < run.engineLease.until) return;
+      // 到期且原推进器已死才可起新推进器；新进程仍在run锁内认领原action。
+      delete run.engineLease;
       const node = nodeCommand([entry, id], engineEnvironment());
       const child = spawn(node.file, node.args, { ...backgroundSpawn(), stdio: ['ignore', fd.fd, fd.fd], env: node.env });
       await new Promise<void>((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
@@ -1122,24 +1588,33 @@ export async function launchAutopilotEngine(id: string): Promise<boolean> {
 export async function stopAutopilot(id: string, deps: AutopilotDeps = {}): Promise<AutopilotRun> {
   const runner = depsOf(deps);
   const before = await readAutopilot(id);
-  if (isEndedState(before.state)) return before;
+  if (isEndedState(before.state)) { if (before.flow?.lead) await recoverEndedProjectClaim(before); return before; }
   // 先拿这台执行的动作锁：正在派活的那一步要么先把任务号写回来（我们随后把它停掉），
   // 要么已经发现"收了"而根本不派。停下之后再进来的一步，只会在锁里读到 stopped 然后什么都不做。
   return withLock(actionLockDir(id), async () => {
     const run = await readAutopilot(id);
-    if (isEndedState(run.state)) return run;
+    if (isEndedState(run.state)) { if (run.flow?.lead) await recoverEndedProjectClaim(run); return run; }
     await killEngine(run.pid, run.pidSince);
-    const jobs = new Set(allJobs(run));
+    if(run.splitExecution){const {stopSplitExecutionJobs}=await import('./split-execution.ts');await stopSplitExecutionJobs(run,runner.stopJob);}
+  const jobs = new Set(allJobs(run));
     if (run.action && !run.action.jobs?.length) {
       const found = await runner.find(run, run.action).catch(() => null);
       for (const job of found ?? []) jobs.add(job);
     }
-    for (const job of jobs) await runner.stopJob(job).catch(() => {});
-    return updateAutopilot(id, current => {
+    for (const job of jobs) {
+      if (run.action?.planning) {
+        const record = await readJob(job).catch(()=>null);
+        if (!record || record.autopilot?.run !== run.id || record.project !== run.project || record.repo !== run.repo) continue;
+      }
+      await runner.stopJob(job).catch(() => {});
+    }
+    const stopped = await updateAutopilot(id, current => {
       if (isEndedState(current.state)) return;
       advance(current, { kind: 'stop', note: '主人收手了：推进器和在动的活都停下了。' });
-      delete current.pid; delete current.pidSince;
+      delete current.pid; delete current.pidSince; delete current.engineLease;
     });
+    if (stopped.flow?.lead) await recoverEndedProjectClaim(stopped);
+    return stopped;
   }, ACTION_LOCK_WAIT_MS);
 }
 

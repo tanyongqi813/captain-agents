@@ -1,11 +1,11 @@
 # TASK-038 — 停滞看管接入与有界停机证据
 
 - handoff_contract: `1`
-- status: `IN_PROGRESS`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-037[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `12`
+- current_attempt: `none`
 
 ## 业务结果
 
@@ -51,3 +51,7 @@ runner 看管接入纯检测结果；首次进入异常产生一次预警与快�
 
 - expected_primary_files: `3`
 - exception_reason: `none`
+
+## 整项收口（2026-11-30，ADR-005）
+
+离线判定、停止请求、证据保存、回交和崩溃恢复有替身证据（沙箱外复跑通过；「真实runner假进程持续输出…」在高负载下偶发失败，转到 TASK-053）。生产启用（缺省策略、设置入口、runner 生命周期接线、阈值校准）转到 TASK-057。 最新一轮复审已经通过，按 ADR-005 整项判为 `PASSED_WITH_NOTES`，不再为本任务开新轮。

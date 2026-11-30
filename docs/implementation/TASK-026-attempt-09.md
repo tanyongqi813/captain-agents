@@ -1,0 +1,12 @@
+# Implementation Report — TASK-026 / attempt-09
+- outcome: partial
+- handoff: checkpoint
+- stop_reason: scope_conflict（单批一次纠偏上限）
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/offline-queue.ts, src/core/autopilot-engine.ts, test/task-plan.test.ts
+- completed_scope: 显式离线终态审计字段/校验；原run/epoch/request/token/源/角色/项目与专用副本绑定，己方终态job/用量/原patch核对，双读变化拒绝；engine收尾与显式冷ended读取接线；halt保留预扣与全局串行，不退款不重派。
+- remaining_gaps: 最新三项终态验收失败，尚未证明整批通过；完整任务仍缺真实授权/撤销、公平并行、冲突证明及正式依赖集成。
+- anchors_touched: OfflineReservation/checked/reserveOfflineQueue/offlineQueuePermit/finalizeOfflineQueueRun; stepAutopilot/stepOfflineQueue::end; 离线周期终态。
+- verification: planning结构 → PASS；首12项9通过3失败19.413秒（测试误用exec返回值x.trim）；一次纠偏修辅助返回值与cwd，并加强原角色/用量核对；最终终态0/3 FAIL6.485秒，TypeError receipt.terminal.evidence；四工程npm run typecheck与git diff --check → PASS，latest_code_covered: yes（类型/diff），no（运行验收未通过）。未重跑全量/UI/build/真实调用。
+- active_findings: F-03 unresolved，测试浅拷贝pending.reservations与audited/receipt共用，delete terminal破坏了预期值；不是最终化成功证据。
+- scope_or_baseline_notes: 首9项通过覆盖加强核对前代码，不冒充最新集成证据。最终冷Node调用返回ended且无start/find/stop，但后续审计/停派断言尚未完整走完。保留09实现待审，不再本批重试；10仅修夹具并执行必要最新集成。ps只读核对经审批通过，无执行者/Git写操作；长期Cursor扩展宿主存在，不等于并发修改，写前相关diff归属与已知历史一致。无真实凭据网络模型收费/安装部署/本仓提交push。

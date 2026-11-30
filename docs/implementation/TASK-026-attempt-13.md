@@ -1,0 +1,12 @@
+# Implementation Report — TASK-026 / attempt-13
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/queue-consent.ts, app/main/autopilot-bridge.ts, test/autopilot-desktop.test.ts
+- completed_scope: 专门queueConsentActions消费者record/read/revoke；record需要confirmed=true/request/scope，核心冻结登记repo/角色/预算/期限；锁内原子存储/冷幂等/撤销/严格schema+checksum/64历史256KiB限制；所有结果enabled=false/activation=blocked，无启动依赖，不写config或offline epoch。
+- remaining_gaps: 尚未接IPC/界面，非生产队列激活许可；实际授权消费/费用/并行公平/正式依赖仍缺。
+- anchors_touched: queue-consent与queueConsentActions及队列同意临时项目测试。
+- verification: planning PASS；初类型检查FAIL（keys非类型谓词，raw/value unknown），一次纠偏明确Record类型谓词；专门桥真实持久化/冷幂等/撤销/坏记录1/1 PASS0.687秒；冷并发/历史64/字节/链接1/1 PASS0.774秒；四工程typecheck/diff PASS，latest_code_covered: yes。桥追加脚本初语法错误未写文件，随后完成；非运行通过证据。
+- active_findings: none
+- scope_or_baseline_notes: 普通桌面/core设置补丁不能开启队列；两冷首次请求只同一记录，撤销重放不复活，坏记录不当空，不淘汰。读取记录不是有效运行授权，不承诺过期record可执行，不接真实模型/凭据/网络/提交部署。

@@ -1,11 +1,11 @@
 # TASK-037 — 执行进度与重复读取的确定性检测
 
 - handoff_contract: `1`
-- status: `IN_PROGRESS`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-036[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `03`
+- current_attempt: `none`
 
 ## 业务结果
 
@@ -50,3 +50,7 @@
 
 - expected_primary_files: `3`
 - exception_reason: `none`
+
+## 整项收口（2026-11-30，ADR-005）
+
+错误刷屏、重复读取、日志增长不算进展、有界缓存都有替身证据（21/21）。真实通道采样挪到发布清单。 最新一轮复审已经通过，按 ADR-005 整项判为 `PASSED_WITH_NOTES`，不再为本任务开新轮。

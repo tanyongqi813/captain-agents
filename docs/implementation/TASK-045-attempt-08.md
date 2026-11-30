@@ -1,0 +1,12 @@
+# TASK-045 attempt-08 实施报告
+- outcome: partial
+- handoff: checkpoint
+- stop_reason: soft_budget（本批一次纠偏额度用尽，非宣称25分钟已满）
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/lead-runtime.ts、src/core/autopilot-flow.ts、src/core/autopilot-engine.ts、test/lead-runtime.test.ts
+- completed_scope: 正常FlowDeps.correction显式发布服务及start/find能力接线，复用统一发布/保存消费者和028项目claim；默认无能力仍拒绝。正常执行优先原session/缺失回退、原退避恢复逻辑，执行成功返回reviewing。CLAIMED只读复审先核同owner claim/项目/Spec/台账，证据包使用当前胶囊，后续accept/验收可完成。旧offline接口包装兼容，无新增offline模式标志。
+- actual_normal_flow: 两条真实自有Node替身执行原session/缺失回退，实际收到新正文并修改base.txt，独立复审绑定新胶囊，最后正常run completed、claim ended、HEAD不变，均不带offlinePlanning*标志。仅发布边界回调用显式fixture事务替身，外部模型/登录/Git基准未启。
+- verification: 初定向5项3PASS/2FAIL18.875秒（实际worker夹具内嵌换行未转义）；唯一纠偏改JSON.stringify后两完整正常链2/2 PASS11.178秒；随后新增依赖拒绝/冷发布两项1PASS/1FAIL4.464秒，冷脚本另一个one换行同类语法错误F08，尚未发生目标退出73。四工程types/diff PASS。未继续纠偏或再开同轮会话，冷恢复不冒称通过。
+- active_findings: F-08 unresolved（冷发布重放测试脚本转义）。
+- remaining_gaps: 修复冷fixture语法并证明发布断点、两个冷消费者仅start1；真实供应商适配器/基准授权/默认配置启用/正式整链未过。一次纠偏用尽，未自动续修。
+- scope_or_baseline_notes: 08 Capsule CLOSED/Review CHANGES_REQUESTED，09为单测试文件delta。此前02821正常生命周期已独立复审通过。全部dirty保留，无真实网络模型凭据收费/安装部署/本仓提交push。

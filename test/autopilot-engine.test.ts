@@ -655,6 +655,9 @@ await stepAutopilot(id, deps);
 test('跨进程领执行权：两个真进程同时起来，只有一个拿到这台执行，另一个当场退出', async t => {
   const c = await start(t);
   const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['codex:high'] });
+  const { randomUUID } = await import('node:crypto');
+  const expiredToken = randomUUID(), at = Date.now() - 30001;
+  await updateAutopilot(run.id, r => { r.engineLease = { token: expiredToken, at, until: at + 30000 }; });
   const script = join(c.temp, 'run-child.mjs');
   await writeFile(script, `
 import { runAutopilot } from ${JSON.stringify(pathToFileURL(join(root, 'src/core/autopilot-engine.ts')).href)};
@@ -680,6 +683,7 @@ await runAutopilot(process.argv[2], { ...deps, pollMs: 20 });
   assert.match(loser.err, /无人看守的推进进程已经在跑/);
   const held = await readAutopilot(run.id);
   assert.equal(held.pid, winner.child.pid, '登记里的推进器进程号必须是真正拿到执行权的那个');
+  assert.notEqual(held.engineLease!.token, expiredToken); assert.equal(held.engineLease!.until - held.engineLease!.at, 30000);
   winner.child.kill('SIGKILL');
 });
 
@@ -1637,4 +1641,100 @@ test('生产适配层：多成员补做中途叫不醒时，已经叫醒的当�
   const untouched = JSON.parse(await readFile(join(jobDir(broken.id), 'job.json'), 'utf8')) as Job;
   assert.equal(untouched.resume, undefined, '叫不醒的那件一步都没动');
   assert.equal(untouched.state, 'failed');
+});
+
+test('推进器租约：原owner已死仍须到期，正常入口到期后接回原动作而非重派', async t => {
+  await start(t);
+  const { randomUUID } = await import('node:crypto');
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['codex:high'] });
+  const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+  const oldPid = child.pid!; await new Promise<void>(r => child.once('exit', () => r()));
+  let now = Date.now(); const token = randomUUID(), action = 'existing-lease-action';
+  await updateAutopilot(run.id, r => {
+    advance(r, { kind: 'intent' }); r.action = { token: action, node: 'TASK-002', attempt: 1, at: new Date(now).toISOString() };
+    r.attemptCount = 1; r.nodes[0].attempts = 1; r.attempts.push({ token: action, node: 'TASK-002', attempt: 1, at: new Date(now).toISOString() });
+    r.pid = oldPid; r.engineLease = { token, at: now, until: now + 30000 };
+  });
+  const w = world({ autoDone: true }); w.evidence.set(action, ['previous-job']); w.jobs.set('previous-job', 'done');
+  await runAutopilot(run.id, { ...w.deps, now: () => now, pollMs: 1 });
+  assert.equal(w.starts.length, 0); assert.equal((await readAutopilot(run.id)).engineLease!.token, token);
+  now += 30000;
+  await runAutopilot(run.id, { ...w.deps, now: () => now, pollMs: 1 });
+  const done = await readAutopilot(run.id); assert.equal(done.state, 'needs_owner'); assert.equal(w.starts.length, 0);
+  assert.deepEqual(done.attempts[0].jobs, ['previous-job']); assert.equal(done.engineLease, undefined); assert.equal(done.pid, undefined);
+});
+
+test('推进器租约：owner活着即使到期也不抢占，损坏期限拒绝写入', async t => {
+  await start(t); const { randomUUID } = await import('node:crypto');
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['codex:high'] });
+  const child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) { const done = new Promise<void>(r => child.once('exit', () => r())); child.kill(); await done; } });
+  await new Promise<void>(r => child.once('spawn', () => r()));
+  const now = Date.now(), token = randomUUID();
+  await updateAutopilot(run.id, r => { r.pid = child.pid; r.engineLease = { token, at: now - 30000, until: now }; });
+  const w = world({ autoDone: true }); await runAutopilot(run.id, { ...w.deps, now: () => now, pollMs: 1 });
+  assert.equal(w.starts.length, 0); assert.equal((await readAutopilot(run.id)).pid, child.pid);
+  assert.equal((await readAutopilot(run.id)).engineLease!.token, token);
+  assert.equal(await launchAutopilotEngine(run.id), false);
+  await assert.rejects(updateAutopilot(run.id, r => { r.engineLease!.until++; }), /租约/);
+});
+
+test('推进器租约：旧owner丢失令牌后不写用时、不清新owner且不再推进', async t => {
+  await start(t); const { randomUUID } = await import('node:crypto');
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['codex:high'] });
+  const w = world(); let swapped = false, now = Date.now(), replacement = randomUUID();
+  const inspect = w.deps.inspect!;
+  await runAutopilot(run.id, { ...w.deps, now: () => now, pollMs: 1, inspect: async jobs => {
+    const state = await inspect(jobs);
+    if (!swapped) { swapped = true; now += 1000; await updateAutopilot(run.id, r => { r.engineLease = { token: replacement, at: now, until: now + 30000 }; }); }
+    return state;
+  } });
+  const after = await readAutopilot(run.id); assert.equal(swapped, true); assert.equal(w.starts.length, 1);
+  assert.equal(after.engineLease!.token, replacement); assert.equal(after.elapsedSeconds, 0); assert.equal(after.pid, process.pid);
+  assert.ok(after.action); assert.equal(after.state, 'executing');
+});
+
+
+test('租约恢复反馈：实际死进程未到期拒绝并显示等待，到期受控接回原任务', async t => {
+  await start(t);
+  const { randomUUID } = await import('node:crypto');
+  const { autopilotList, autopilotStatus } = await import('../src/cli/autopilot.ts');
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['codex:high'] });
+  const child = spawn(process.execPath, ['-e', 'process.exit(0)'], { stdio: 'ignore' });
+  const pid = child.pid!; await new Promise<void>(resolve => child.once('exit', () => resolve()));
+  const at = Date.now(), token = randomUUID(), action = 'resume-feedback-action';
+  await updateAutopilot(run.id, r => {
+    advance(r, { kind: 'intent' }); r.pid = pid;
+    r.engineLease = { token, at, until: at + 30000 };
+    r.action = { token: action, node: 'TASK-002', attempt: 1, at: new Date(at).toISOString() };
+    r.attemptCount = 1; r.nodes[0].attempts = 1;
+    r.attempts.push({ token: action, node: 'TASK-002', attempt: 1, at: new Date(at).toISOString() });
+  });
+  await assert.rejects(resumeAutopilot(run.id), error => {
+    assert.match(String(error), /等待原执行权到期/); assert.match(String(error), /本次未启动/);
+    assert.doesNotMatch(String(error), /已经在跑/); return true;
+  });
+  const lines: string[] = [], original = console.log;
+  console.log = (...args) => { lines.push(args.join(' ')); };
+  try { await autopilotList(); await autopilotStatus(run.id); } finally { console.log = original; }
+  assert.match(lines.join('\n'), /等待 .*原执行权到期后运行 xagents autopilot resume/);
+  const waiting = await readAutopilot(run.id);
+  assert.equal(waiting.pid, undefined); assert.equal(waiting.engineLease!.token, token);
+  assert.equal(waiting.action!.token, action); assert.equal(waiting.attemptCount, 1);
+  await updateAutopilot(run.id, r => { const past = Date.now() - 30001; r.engineLease = { token, at: past, until: past + 30000 }; });
+  lines.length = 0; console.log = (...args) => { lines.push(args.join(' ')); };
+  try { await autopilotStatus(run.id); } finally { console.log = original; }
+  assert.doesNotMatch(lines.join('\n'), /等待 .*原执行权到期/);
+  assert.match(lines.join('\n'), /resume .*接着走/);
+  const w = world({ autoDone: true }); w.evidence.set(action, ['prior-job']); w.jobs.set('prior-job', 'done');
+  const recovered = await resumeAutopilot(run.id, { launch: async id => { await runAutopilot(id, { ...w.deps, pollMs: 1 }); return true; } });
+  assert.equal(recovered.state, 'needs_owner'); assert.equal(w.starts.length, 0);
+  assert.deepEqual(recovered.attempts[0].jobs, ['prior-job']); assert.equal(recovered.attemptCount, 1);
+  assert.equal(recovered.engineLease, undefined); assert.equal((await listAutopilots()).runs.length, 1);
+});
+
+test('租约恢复反馈：拒绝后登记已变化不冒称进程仍活', async t => {
+  await start(t);
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['codex:high'] });
+  await assert.rejects(resumeAutopilot(run.id, { launch: async () => false }), /本次未启动，登记已发生变化/);
 });

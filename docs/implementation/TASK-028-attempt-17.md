@@ -1,0 +1,12 @@
+# Implementation Report — TASK-028 / attempt-17
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/autopilot.ts, src/core/autopilot-engine.ts, test/autopilot-engine.test.ts
+- completed_scope: 正常runAutopilot/launchAutopilotEngine接engineLease(token/at/until)，固定30秒仅为接管等待期限；旧登记兼容，正常锁内领取/循环续期、用时与终态清理按当前token栅栏。活owner不抢；死owner到期前拒绝、到期后认领原action不重派。stop清lease，reconcile保留原lease以免清PID变相跳过期限。未新增offline专用入口或启用开关。
+- remaining_gaps: 这是正常推进器执行权期限，不是跨项目CLAIMED Capsule成组租约/完整TASK028。F03不可变执行基准、真实重规划启用/项目级租约事务及完整集成仍缺；无部署。
+- anchors_touched: AutopilotRun/assertRun; runAutopilot/launchAutopilotEngine/stopAutopilot; 正常推进器租约/跨进程执行权测试。
+- verification: planning PASS；初types FAIL unknown对象lease，唯一纠偏明确NonNullable结构并运行时完整校验；新三租约+原同进程并发/动作认领5/5 PASS2.122秒；原推进器被杀/停止/受控恢复/跨进程4/4 PASS1.958秒；强化跨进程夹具为过期持久租约后，最新跨进程1/1 PASS0.808秒。四工程types/diff PASS，latest_code_covered: yes；最后仅测试变化，类型覆盖src不重复。
+- active_findings: none
+- scope_or_baseline_notes: 原owner用实际自有Node先活后退出/保持活；未过期starts0，已过期认领previous-job不重派；丢令牌的旧循环不写用时/清新owner。两个真实进程竞争过期租约，只一持有新token/PID，另一个退出。测试只替换外部模型任务，正常入口本身不依赖offlinePlanningStart/offlineQueueExecution。30秒不是worker截止，也不对活而无响应的进程强制接管；单次正在等待的外部调用不被本lease抢占，仅下一推进边界和统计/清理写回栅栏，仍依赖原action锁/持久token。真实发布/基准/模型/密钥/网络/提交部署均未启。

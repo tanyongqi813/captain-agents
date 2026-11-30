@@ -1,11 +1,11 @@
 # TASK-032 — 连接推理强度默认值与能力校验
 
 - handoff_contract: `1`
-- status: `IN_PROGRESS`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-031[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `09`
+- current_attempt: `none`
 
 ## 业务结果
 
@@ -54,3 +54,7 @@ reasoningCapabilities为可选保存声明，绑定规范化baseUrl及wireApi，
 
 - expected_primary_files: `3`
 - exception_reason: `none`
+
+## 整项收口（2026-11-30，ADR-005）
+
+默认强度、能力声明与未知能力拒绝都有替身证据（核心 66/66、界面 12/12）。真实中转站能力挪到发布清单。 最新一轮复审已经通过，按 ADR-005 整项判为 `PASSED_WITH_NOTES`，不再为本任务开新轮。

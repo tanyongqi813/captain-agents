@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { access, mkdir, readFile, readdir, writeFile, stat } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
-import { context, until } from './helpers.ts';
+import { context, declareDeepseekHigh, until } from './helpers.ts';
 import { alive } from '../src/core/fsx.ts';
 import { isWindows, processSince } from '../src/core/platform.ts';
 import { createChat, appendChatMessage, readChat, readMessages, sayInChat, chatDir, pendingForLead, REPORT_MAX, updateChat } from '../src/core/chat.ts';
@@ -25,6 +25,7 @@ async function setup(t: TestContext, reports: Record<string, string | string[]> 
     for (const id of await readdir(join(c.home, 'chats')).catch(() => [])) await stopChat(id).catch(() => {});
   });
   c = await context(t);
+  await declareDeepseekHigh(c.home);
   const keys = ['XAGENTS_HOME', 'XAGENTS_FAKE_WORKER', 'XAGENTS_APPLICATIONS', 'XAGENTS_CAFFEINATE', 'XAGENTS_MAX_RUNNING', 'XAGENTS_TRASH', 'XAGENTS_SRT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'XA_TEST_MODE', 'XA_TEST_REVIEW', 'XA_TEST_FREEZE', 'XA_TEST_CHAT_REPORTS', 'XA_TEST_CHAT_MODES'];
   const saved = keys.map(k => [k, process.env[k]] as const);
   for (const key of keys) { if (c.env[key] === undefined) delete process.env[key]; else process.env[key] = c.env[key]; }
@@ -344,7 +345,7 @@ describe('项目群聊推进', { concurrency: 1 }, () => {
     await wakeChat(chat.id); assert.equal((await c.jobs()).length, 1);
     // 已停止、没输出的成员不能伪造会话号；让另一位接手验证群仍可用。
     await sayInChat(chat.id, '@DeepSeek 新安排', 'owner'); const done = await settled(chat.id);
-    assert.ok(done.members[1].job);
+    assert.ok(done.members[1].job, JSON.stringify(await readMessages(chat.id)));
     assert.ok((await readMessages(chat.id)).some(m => m.text === '停下了。'));
   });
 
@@ -526,7 +527,7 @@ describe('项目群聊推进', { concurrency: 1 }, () => {
 
 test('不设限通过 wake 叫醒 95% 的成员并续接，无需 force', async t => {
   const c = await setup(t, { grok: ['第一轮完成', '第二轮完成'] }), at = new Date().toISOString();
-  await writeFile(join(c.home, 'config.json'), JSON.stringify({ limits: { maxRunning: 12, quotaStop: null } }));
+  await writeSettings({ limits: { maxRunning: 12, quotaStop: null } });
   await mkdir(join(c.home, 'cache'), { recursive: true });
   const refreshQuota = () => writeFile(join(c.home, 'cache/quota.json'), JSON.stringify({ queriedAt: at, providers: [
     { name: 'Grok', icon: 'grok', plan: null, at, bars: [{ label: '本期额度', used: 95, reset: null }] },

@@ -1,10 +1,12 @@
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { paths, safeName } from './paths.ts';
 import { writeAtomic } from './fsx.ts';
 import { findProject } from './project.ts';
-import { readDispatchCapsule, readTaskPlan } from './task-plan.ts';
+import { readDispatchCapsule, readTaskPlan, capsuleFingerprint } from './task-plan.ts';
+import { writePlanningSnapshot } from './planning-snapshot.ts';
 import { dispatch, launch } from './dispatch.ts';
+import { git } from './worktree.ts';
 import type { Job } from './job.ts';
 import type { DispatchCapsule, PlanTask } from './task-plan.ts';
 import type { Project } from './project.ts';
@@ -53,13 +55,39 @@ export async function readyTask(projectName: string, taskId: string): Promise<{ 
   const capsule = await readDispatchCapsule(project.repo, task.id);
   return { project, task, capsule };
 }
-// start 可替换供测试替身；其余一律走现有 dispatch 流程（项目、策略、额度、隔离、并发、DeepSeek 闲时检查都在里面）。
-export async function planDispatch(input: PlanDispatchInput, start: typeof launch = launch): Promise<Job[]> {
+
+// 事务标识只由任务、轮次和当前执行说明指纹决定：同一份绑定重放得到同一快照，不含时间或可变路径。
+function planningTransaction(capsule: Pick<DispatchCapsule, 'taskId' | 'attempt' | 'fingerprint'>): string {
+  return `plan:${capsule.taskId}:${capsule.attempt}:${capsule.fingerprint}`;
+}
+
+// claim/lease 期间由平台自己更新的规划事务标记和项目锁，不是主人未提交的源码。
+// 纠偏回退只逐项豁免这两份平台状态和当前 Capsule；其他脏文件照旧拒绝。
+export const PLANNING_STATE_FILES = ['docs/.planning-transaction.json', 'docs/.lock/owner.json'] as const;
+
+// 给一份已经核对过的执行说明做内容寻址快照。base 必须是调用方已经固定的完整提交号，这里不再重读分支。
+export async function preparePlanningSnapshot(repo: string, base: string, capsule: DispatchCapsule): Promise<{ digest: string; transaction: string }> {
+  if (capsuleFingerprint(capsule.text) !== capsule.fingerprint) throw new Error('执行说明指纹和原文对不上，未生成规划快照。');
+  const transaction = planningTransaction(capsule);
+  const digest = await writePlanningSnapshot({
+    project: await realpath(repo), base, transaction, rel: capsule.rel, text: capsule.text,
+  });
+  return { digest, transaction };
+}
+// start 可替换供测试替身；beforeDispatch 只给测试在快照和权威重读之后、dispatch 重读脏文件之前插入动作。
+// 其余一律走现有 dispatch 流程（项目、策略、额度、隔离、并发、DeepSeek 闲时检查都在里面）。
+export async function planDispatch(input: PlanDispatchInput, start: typeof launch = launch, beforeDispatch?: () => Promise<void>): Promise<Job[]> {
   if (!input || typeof input !== 'object') throw new Error('派发参数格式不对。');
   const projectName = safeName(String(input.project ?? ''));
   if (!Array.isArray(input.who) || !input.who.length) throw new Error('请先选择至少一位选手再派发。');
   if (input.who.length > 12 || input.who.some(choice => typeof choice !== 'string' || choice.length > 100)) throw new Error('选手选择不合法，请重新选择。');
   const { project, task, capsule } = await readyTask(projectName, input.taskId);
+  // 先解析成完整提交号并固定下来。后面的快照和 dispatch 都用这一串，不再重读会变的分支名。
+  const base = (await git(project.repo, ['rev-parse', '--verify', '--end-of-options', 'main^{commit}'])).trim();
+  const { digest, transaction } = await preparePlanningSnapshot(project.repo, base, capsule);
+  // 快照落盘后再做一次权威重读。状态或执行说明已变就由原校验拒绝；指纹或锚点变化则交给 dispatch 拒绝。
+  const current = await readyTask(projectName, input.taskId);
+  if (beforeDispatch) await beforeDispatch();
   const title = cap(`${task.id} ${task.title}`, TITLE_MAX);
   const summary = cap(task.goal || `按任务规划执行 ${task.id}（${task.title}）`, SUMMARY_MAX);
   // 题目写进登记处的缓存目录（不进仓库、不给选手直接看路径），dispatch 读完即删。
@@ -69,10 +97,14 @@ export async function planDispatch(input: PlanDispatchInput, start: typeof launc
   try {
     await writeAtomic(file, promptText(capsule, input.extra));
     return await dispatch(file, {
-      who: input.who, project: project.name, title, summary, kind: '实现',
+      who: input.who, project: project.name, title, summary, kind: '实现', base,
       ...(input.ro ? { ro: true } : {}),
+      dirtyAllow: [capsule.rel],
       plan: { taskId: task.id, spec: task.spec ?? `docs/tasks/${task.id}.md` },
-      capsule: { rel: capsule.rel, fingerprint: capsule.fingerprint, anchors: [...capsule.anchors] },
+      capsule: {
+        rel: current.capsule.rel, fingerprint: current.capsule.fingerprint, anchors: [...current.capsule.anchors],
+        snapshot: { digest, transaction },
+      },
       ...(input.autopilot ? { autopilot: { ...input.autopilot } } : {}),
     }, start);
   } finally {

@@ -56,9 +56,10 @@ await consumer.sample(obs(100));console.log(JSON.stringify(await consumer.sample
   assert.match(await readFile(join(c.home, 'jobs', a.id, 'diff.patch'), 'utf8'), /proof.txt/);
   const child = await readFile(join(a.worktree, 'child-tick.txt'), 'utf8');
   const beforeB = Number(await readFile(join(b.worktree, 'tick.txt'), 'utf8'));
-  await sleep(1200);
+  await sleep(1200); // 给 A 的子孙留出时间，下面才能证明它们确实停了
+  const afterB = await until(async () => Number(await readFile(join(b.worktree, 'tick.txt'), 'utf8')), tick => tick > beforeB, 10_000);
   assert.equal(await readFile(join(a.worktree, 'child-tick.txt'), 'utf8'), child);
-  assert.ok(Number(await readFile(join(b.worktree, 'tick.txt'), 'utf8')) > beforeB);
+  assert.ok(afterB > beforeB);
   assert.equal((await c.jobs()).find(j => j.id === b.id)?.state, 'running');
   assert.equal((await c.jobs()).length, 2);
   const evidence = JSON.parse(await readFile(join(c.home, 'jobs', a.id, 'execution-guard-1.json'), 'utf8'));

@@ -1,11 +1,11 @@
 # TASK-033 — 每日预估金额账本与双阈值
 
 - handoff_contract: `1`
-- status: `IN_PROGRESS`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-031[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `17`
+- current_attempt: `none`
 
 ## 业务结果
 
@@ -48,3 +48,7 @@
 
 - expected_primary_files: `4`
 - exception_reason: `活动预算组设置/派发/只读视图/编辑器必须原子接线，避免接受选择却仍按default派发或展示。`
+
+## 整项收口（2026-11-30，ADR-005）
+
+定点金额、软硬阈值、并发预留、跨日与迟到补差都有替身证据（核心 34/34、界面 18/18）。真实账单核对挪到发布清单。 最新一轮复审已经通过，按 ADR-005 整项判为 `PASSED_WITH_NOTES`，不再为本任务开新轮。

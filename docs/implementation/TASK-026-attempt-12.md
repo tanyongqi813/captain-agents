@@ -1,0 +1,12 @@
+# Implementation Report — TASK-026 / attempt-12
+- outcome: completed
+- handoff: none
+- stop_reason: none
+- workspace_branch: /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents @ codex/custom-requirements
+- changed_files: src/core/task-plan.ts, test/task-plan.test.ts
+- completed_scope: 实际显式离线readHandoffReport提供writeSetReview，同一planningSnapshot当前dispatchable+Capsule精确白名单；task/attempt/path/fingerprint/files溯源，大小写/NFC/目录前缀相交诊断；最多20合法合同/20无法解析任务/190对，超限truncated；固定parallel=false/sharedResources=unproven，单候选与默认报告、登记观察/串行保持。
+- remaining_gaps: 没有生成输出/共享资源机器契约，不能声称无冲突或并行独占；真实用户授权桥/公平并行/资源租约/正式依赖集成仍缺。
+- anchors_touched: OfflineQueuePreview/offlineQueuePreview; 离线队列写集实际报告夹具。
+- verification: planning PASS；首轮写集overlap/source/limit+旧预览2项+预留race共6/6 PASS2.325秒；追加invalid-limit/disjoint 2/2 PASS0.780秒；四工程npm run typecheck与git diff --check PASS，latest_code_covered: yes。生产通过后未再改；追加测试不重跑此前通过组。无失败/纠偏。
+- active_findings: none
+- scope_or_baseline_notes: 仅合法当前dispatchable入证，DRAFT/CLAIMED排除、glob未证明；source修改更新fingerprint和冲突；23合法截20/190对，23非法截20且truncated；完全不相交仍parallel=false。临时项目报告无worker/制品改写，旧预留实际消费者通过。与046父子写集编译不同，不修改其已过规则。真实凭据模型网络收费/提交部署均无。

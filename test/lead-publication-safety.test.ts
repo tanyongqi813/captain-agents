@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { publishLeadCorrection } from '../src/core/lead-capsule.ts';
 
 const request = { taskId: 'TASK-040', currentAttempt: '01', candidate: 'a'.repeat(64), findingIds: ['F-01'], replyText: 'not executable' };
-const refused = /完整规划事务、领取租约和执行基准/;
+const refused = /自动发布尚未具备项目授权/;
 
 test('incomplete publication refuses without creating even an absent repository', async t => {
   const root = await mkdtemp(join(tmpdir(), 'lead-publication-'));

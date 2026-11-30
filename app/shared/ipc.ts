@@ -1,3 +1,4 @@
+import type { QueueConsent, QueueConsentScope } from '../../src/core/queue-consent.ts';
 import type { View } from '../../src/core/view-types.ts';
 import type { ProjectCheck } from '../../src/core/project-check.ts';
 import type { WorkersPolicy } from '../../src/core/policy.ts';
@@ -17,6 +18,7 @@ export const channels = {
   projectUpdate: 'xa:project-update', projectRemove: 'xa:project-remove', projectCheck: 'xa:project-check',
   planDispatch: 'xa:plan-dispatch', planSpec: 'xa:plan-spec',
   autopilotStart: 'xa:autopilot-start', autopilotStop: 'xa:autopilot-stop',
+  queueConsentRead: 'xa:queue-consent-read', queueConsentRecord: 'xa:queue-consent-record', queueConsentRevoke: 'xa:queue-consent-revoke',
   feishuStatus: 'xa:feishu-status', feishuConnect: 'xa:feishu-connect', feishuTest: 'xa:feishu-test', feishuDisconnect: 'xa:feishu-disconnect',
   decide: 'xa:decide', redo: 'xa:redo', stop: 'xa:stop', comment: 'xa:comment',
   teamSay: 'xa:team-say', teamStop: 'xa:team-stop',
@@ -149,6 +151,9 @@ export type XaBridge = {
   // 打开 Task Spec（docs/tasks/TASK-006.md）：只交项目名和仓库内相对路径，主进程解析出真实文件再打开；
   // 路径不合法或仓库里没有就报中文原因。窗口没有打开任意文件的入口。
   planOpenSpec(input: PlanSpecInput): Promise<void>;
+  queueConsentRead(): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
+  queueConsentRecord(input: { confirmed: true; request: string; scope: QueueConsentScope }): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
+  queueConsentRevoke(id: string): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
   autopilotStart(input: AutopilotInput): Promise<string>;
   autopilotStop(id: string): Promise<void>;
   feishuStatus(): Promise<FeishuStatus>;
