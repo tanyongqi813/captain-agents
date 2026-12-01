@@ -1,7 +1,7 @@
 # TASK-052 — 拆分无人看守推进器
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P2`
 - difficulty: `Medium`
 - dependencies: `TASK-045[PASSED|PASSED_WITH_NOTES]`

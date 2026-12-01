@@ -55,7 +55,7 @@
 | [TASK-049](tasks/TASK-049.md) | 公开 HTTPS 中继与例程回报联调 | DRAFT | P2 | High | TASK-048 | none |
 | [TASK-050](tasks/TASK-050.md) | 异步选手配置与手动派发 | DRAFT | P2 | High | TASK-049 | none |
 | [TASK-051](tasks/TASK-051.md) | 规划存储收敛为单一权威记录 | DRAFT | P2 | High | TASK-028 | none |
-| [TASK-052](tasks/TASK-052.md) | 拆分无人看守推进器 | DRAFT | P2 | Medium | TASK-045 | none |
+| [TASK-052](tasks/TASK-052.md) | 拆分无人看守推进器 | PASSED_WITH_NOTES | P2 | Medium | TASK-045 | none |
 | [TASK-053](tasks/TASK-053.md) | 测试基线修复 | PASSED_WITH_NOTES | P1 | Low | none | none |
 | [TASK-054](tasks/TASK-054.md) | 拆分子任务恢复现场失效时转交主人 | DRAFT | P1 | Medium | TASK-053 | none |
 | [TASK-055](tasks/TASK-055.md) | 成本资料页面与专用桥迁入主仓（主人已取消） | BLOCKED | P1 | High | TASK-053 | none |
@@ -91,6 +91,7 @@
   - **开发通道（主人 2026-11-30 定）**：工作台完整落地前，本项目的开发只用 Codex 和 Cursor，由负责人直接调用命令行（`codex exec` 加 `workspace-write`、`cursor-agent -p` 加 `--sandbox enabled`），在主工作区改动，负责人复审并在隔离外复跑测试。这是对常驻规矩“派活一律用 xagents”的明确例外；落地后再切到 xagents。Cursor 只用主人设置里开着的模型（目前是 Grok 4.7）。
   - **2026-12-01 交接**：负责人从 Claude Code 交给 Codex，先读 [交接说明](implementation/2026-12-01-lead-handoff.md)。
   - Codex 按 [执行手册](implementation/2026-11-30-codex-runbook.md) 一次推进一个任务。
+  - **本轮暂停点**：047、052 已带备注收口。主人重启终端后从 TASK-054 恢复，详见[负责人交接说明](implementation/2026-12-01-lead-handoff.md)。
 
 - 2026-11-03实际恢复推进：046 current13正常独立子执行/共享预算/安全隔离/独立汇合已接，F-15已修；029 current07正常CLI候选回退与网络快照保持。整体未完成，不标整Task PASSED。剩余范围和统一复审检查点见 implementation/2026-11-03-remaining-delivery.md；下一首要子correct/有界运行恢复，再按真实依赖推进043/026。
 
