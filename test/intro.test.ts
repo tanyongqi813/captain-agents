@@ -12,6 +12,9 @@ test('xagents intro 打印给其他 AI 的对接提示词：第一步读手册�
   assert.match(INTRO_TEXT, /`docs\/TASK_LIST\.md`/); assert.match(INTRO_TEXT, /“推荐执行者”只是参考/); assert.match(INTRO_TEXT, /执行胶囊是选手本轮唯一执行合同/);
   assert.match(LEAD_RULE, /`docs\/TASK_LIST\.md`/); assert.match(LEAD_RULE, /负责人先读台账和当前 Task Spec/);
   assert.match(LEAD_RULE, /胶囊是选手本轮唯一执行合同/);
+  assert.match(LEAD_RULE, /xagents project add/);
+  assert.match(LEAD_RULE, /xagents plan verify/);
+  assert.match(LEAD_RULE, /派活一律走 `xagents`/);
   assert.equal(INTRO_TEXT.includes(LEAD_RULE), true, '对接说明末尾原样内嵌常驻规则');
   assert.equal((await cli(['intro', '多余'])).code, 1);
   assert.match((await cli(['--help'])).stdout, /xagents intro/);
