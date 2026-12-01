@@ -37,9 +37,9 @@
    ```
    Codex：
    ```
-   cd /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents && nohup sh -c '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex exec -C /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents -s workspace-write -c model_reasoning_effort="\"high\"" -o /tmp/captain-lead/TASK-052-a01.report.md - < /tmp/captain-lead/TASK-052-a01.prompt.md > /tmp/captain-lead/TASK-052-a01.log.txt 2>&1; echo $? > /tmp/captain-lead/TASK-052-a01.exit' > /dev/null 2>&1 &
+   cd /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents && nohup sh -c '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex exec -C /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents -s workspace-write -c model_reasoning_effort=high -o /tmp/captain-lead/TASK-052-a01.report.md - < /tmp/captain-lead/TASK-052-a01.prompt.md > /tmp/captain-lead/TASK-052-a01.log.txt 2>&1; echo $? > /tmp/captain-lead/TASK-052-a01.exit' > /dev/null 2>&1 &
    ```
-   参数说明：Cursor 的 `--sandbox enabled` 开它自带的隔离，`--trust` 信任这个目录，`--force` 让它不逐条请示就执行命令，`< /dev/null` 防止它等键盘输入；Codex 的 `-s workspace-write` 只让它写这个仓库，`-o` 把最后的报告单独存一份。
+   参数说明：`-c model_reasoning_effort=high` 把推理强度设成高（主人的 Codex 配置缺省是 low；这个值不是合法 TOML 时 Codex 会按原文字符串处理，结果就是 high）。Cursor 的 `--sandbox enabled` 开它自带的隔离，`--trust` 信任这个目录，`--force` 让它不逐条请示就执行命令，`< /dev/null` 防止它等键盘输入；Codex 的 `-s workspace-write` 只让它写这个仓库，`-o` 把最后的报告单独存一份。
 
 4. 等它跑完：每隔几分钟看一次 `.exit` 文件出现没有（例如 `sleep 300; ls /tmp/captain-lead/TASK-047-a01.exit`）。等的时候可以去复审别的任务，或者准备下一轮胶囊，但不要在同一块代码上再派一个执行者。
 5. 跑完后：
