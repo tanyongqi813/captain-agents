@@ -1,11 +1,15 @@
 # TASK-056 — 本地预算双账本接入派发与运行
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `BLOCKED`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-055[PASSED|PASSED_WITH_NOTES]`
 - current_attempt: `none`
+
+## 已取消（主人 2026-11-30）
+
+现阶段不需要本地预算功能，本任务取消，不派发。契约里没有“已取消”状态，所以标为 `BLOCKED`；以后需要时重新评估再改回 `DRAFT`。
 
 ## 业务结果
 额度未知时，派活按主人设的本地每日次数、时长、并发预算有限放行；本地预算和每日金额账本（TASK-033/034）同时生效，任何一边拒绝都不派，失败时两边都退还。

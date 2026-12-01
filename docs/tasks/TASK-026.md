@@ -1,11 +1,15 @@
 # TASK-026 — 项目内与跨项目授权并行队列
 
 - handoff_contract: `1`
-- status: `IN_PROGRESS`
+- status: `DRAFT`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-025[PASSED|PASSED_WITH_NOTES], TASK-027[PASSED|PASSED_WITH_NOTES], TASK-028[PASSED|PASSED_WITH_NOTES], TASK-029[PASSED|PASSED_WITH_NOTES], TASK-030[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `16`
+- current_attempt: `none`
+
+## 冻结（主人 2026-11-30，ADR-005）
+
+已返工 16 轮，做到了离线整条链路；正式开放还缺跨项目公平领取、项目内并行和真实授权入口，并且依赖还是草稿的 TASK-030。按 ADR-005 停下，改回 `DRAFT` 冻结，代码和验收矩阵保留。等单件无人看守（TASK-057、TASK-061、TASK-062）稳定后，再由主人决定是否继续。
 
 ## 业务结果
 

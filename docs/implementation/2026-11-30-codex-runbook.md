@@ -1,60 +1,92 @@
-# Codex 执行手册（2026-11-30 起）
+# 负责人执行手册（2026-12-01 起由 Codex 当负责人）
 
-给 Codex 用：照着这份手册，一次推进一个任务。规矩来自 [ADR-005](../decisions/ADR-005-review-stop-loss.md)，顺序来自 [TASK_LIST.md](../TASK_LIST.md)“当前阶段”。
+给接手指挥的负责人（Codex）用。先读 [交接说明](2026-12-01-lead-handoff.md)，再按这份手册一次推进一个任务。规矩来自 [ADR-005](../decisions/ADR-005-review-stop-loss.md)，顺序以 [TASK_LIST.md](../TASK_LIST.md)“当前阶段”为准。
+
+## 开发通道
+
+工作台完整落地前，负责人直接调用 Codex 或 Cursor 的命令行派活，不经过 xagents（主人 2026-11-30 定）。Codex 额度不够时改用 Cursor。Cursor 只用主人在工作台设置里开着的模型，目前是 Grok 4.7（`grok-4.7-high`）；Cursor 里的 Claude、Sonnet 主人关着，不要用。
+
+### 选谁
+
+- 难度 High、安全敏感（隔离、凭据、权限、额度）或改动面大的：Codex。
+- 难度 Low/Medium、改动集中（一两个文件、只改测试、只改界面）的：Cursor。
+- 两个执行者同时跑时，文件和测试不能重叠（见交接说明 5.1）。
+
+### 派活步骤（每一轮都照做）
+
+1. 准备目录：`mkdir -p /tmp/captain-lead`。每轮的提示词、报告、日志都放这里，文件名带任务号和轮次，例如 `TASK-047-a01`。
+2. 写提示词文件 `/tmp/captain-lead/TASK-047-a01.prompt.md`，内容照下面的模板，只替换尖括号里的部分：
+
+```
+你是这个仓库的实现执行者。先读仓库根目录的 AGENTS.md（项目规则）和 docs/decisions/ADR-005-review-stop-loss.md（复审止损口径），然后严格按本轮执行胶囊干活：
+
+  docs/execution/<TASK-xxx>/attempt-<NN>.md
+
+要点：
+- 只改胶囊“修改白名单”里的文件（最多 <N> 个）；不提交、不 push、不用 git stash；不启动真实选手或真实负责人，不联网。
+- 工作区里有大量其他任务未提交的改动，那是现场，不要回滚、不要整文件覆盖，只做本轮需要的最小改动。
+- 跑测试一律带临时 XAGENTS_HOME，例如：XAGENTS_HOME=$(mktemp -d) node --test --test-timeout=180000 test/<文件>.test.ts
+- 结束时按胶囊末尾“精简 Implementation Report（固定格式）”输出报告，用中文；<本轮报告的额外要求>。
+```
+
+3. 在后台启动执行者（执行者一跑就是几十分钟，不要在前台等；这一步要联网，会请求主人批准）：
+
+   Cursor：
+   ```
+   cd /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents && nohup sh -c 'cursor-agent -p --model grok-4.7-high --workspace /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents --trust --sandbox enabled --force --output-format text "$(cat /tmp/captain-lead/TASK-047-a01.prompt.md)" < /dev/null > /tmp/captain-lead/TASK-047-a01.report.md 2> /tmp/captain-lead/TASK-047-a01.err.txt; echo $? > /tmp/captain-lead/TASK-047-a01.exit' > /dev/null 2>&1 &
+   ```
+   Codex：
+   ```
+   cd /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents && nohup sh -c '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex exec -C /Users/yyw./Documents/ChatGPT/派活工作台/captain-agents -s workspace-write -c model_reasoning_effort="\"high\"" -o /tmp/captain-lead/TASK-052-a01.report.md - < /tmp/captain-lead/TASK-052-a01.prompt.md > /tmp/captain-lead/TASK-052-a01.log.txt 2>&1; echo $? > /tmp/captain-lead/TASK-052-a01.exit' > /dev/null 2>&1 &
+   ```
+   参数说明：Cursor 的 `--sandbox enabled` 开它自带的隔离，`--trust` 信任这个目录，`--force` 让它不逐条请示就执行命令，`< /dev/null` 防止它等键盘输入；Codex 的 `-s workspace-write` 只让它写这个仓库，`-o` 把最后的报告单独存一份。
+
+4. 等它跑完：每隔几分钟看一次 `.exit` 文件出现没有（例如 `sleep 300; ls /tmp/captain-lead/TASK-047-a01.exit`）。等的时候可以去复审别的任务，或者准备下一轮胶囊，但不要在同一块代码上再派一个执行者。
+5. 跑完后：
+   - `.exit` 不是 0，或者报告是空的：先看 `.err.txt`（Cursor）或 `.log.txt` 的末尾（Codex）。常见原因：
+     - Codex 写着 “You've hit your usage limit”：额度用完了，改派 Cursor，或者等额度恢复。
+     - Cursor 写着 “Connection lost, reconnecting”：只是在重连，一般会自己恢复；一直失败就请主人在终端运行 `cursor-agent status` 看登录状态。
+     - 额度用完时执行者也可能已经改了一部分代码：按工作区的实际 diff 复审，下一轮胶囊要求它补交上一轮的说明。
+   - 正常结束：读报告，再按下面“每个任务一轮的流程”第 4 步复审。不要只信报告，必须看 `git diff` 并自己复跑测试。
 
 ## 执行顺序
 
-同时在做的任务不超过 3 个；排在前面的没有收口，后面的不开工，除非下表写了可以并行。
+同时在做的任务不超过 3 个；排在前面的没收口，后面的不开工，除非下表写了可以并行。
 
 | 顺序 | 任务 | 说明 |
 |---|---|---|
-| 1 | TASK-053 测试基线修复 | 全量 `npm test` 变绿，是后面每次验收的底子 |
-| 2 | TASK-059 命令行按执行胶囊派活 | 主人要从 Claude Code 指挥，优先 |
-| 2 | TASK-052 拆分推进器 | 只搬移代码，不改行为；可以和 054、057 并行 |
-| 2 | TASK-054 拆分子任务恢复现场失效时转交主人 | |
-| 2 | TASK-057 停滞看管接入生产 | |
-| 3 | TASK-055 成本资料页面与专用桥迁入主仓 | 从 `.worktrees/task-018` 迁入 |
-| 4 | TASK-056 本地预算双账本接入派发与运行 | |
-| 5 | TASK-043 前置解除后的自动规划与激活 | |
-| 6 | TASK-026 项目内与跨项目授权并行队列 | |
-| 7 | TASK-061 Claude Code 选手接入 | 等 TASK-060 真机探针完成；060 Codex 在隔离里跑不了，由负责人做 |
-| 8 | TASK-062 自动负责人可选 Claude Code | 等 061、052 |
-| 9 | TASK-058 通道探测手动入口 | P2 |
-| 之后 | TASK-051 单一权威记录 | 动手前先写 ADR-006，等主人确认 |
+| 1 | TASK-052 拆分推进器 | 只搬移代码；建议一轮只拆一个文件；062 要等它 |
+| 2 | TASK-054 拆分子任务恢复现场失效时转交主人 | 小活；等 052 第 1 轮收口再开（测试会导入正在拆的推进器，见交接说明 5.1） |
+| 1 | TASK-047 桌面白屏复现与恢复入口 | 可以和 052 并行；先改 `docs/ui-spec.md` 再改界面；要截图检查浅色、深色、窄窗口 |
+| 2 | TASK-062 自动负责人可选 Claude Code | 等 052 |
+| 2 | TASK-057 停滞看管接入生产 | 先只对 Cursor 开放，缺省关闭 |
+| 3 | TASK-043 前置解除后的自动规划与激活 | 多项目同时跑、每项目一条线；授权只在桌面给；负责人可自动把草稿改成可派发（主人 2026-12-01 定，见任务说明） |
+| 3 | TASK-069 桌面无人看守授权页 | 等 043 |
+| 4 | TASK-066 派活起点可选、TASK-058 通道探测手动入口、TASK-068 Codex 额度显示 | 工作台正式启用前完成；058 修好后全量测试才稳定全绿 |
+| 之后 | TASK-065 规划技能纳入仓库、TASK-051 单一权威记录 | 051 动手前先写 ADR-006，等主人确认 |
+
+已完成或取消的不再列出：028、053、059、060、061、063、064、067 已收口；018、055、056 主人取消；026 冻结回草稿，030 保持草稿；044、048～050 是 P2 草稿，暂不排期。
 
 ## 每个任务一轮的流程
 
-1. **找当前胶囊**：读 `docs/tasks/TASK-0xx.md` 的 `current_attempt`。
-   - 对应的 `docs/execution/TASK-0xx/attempt-NN.md` 存在且是 `READY`：直接执行它。
-   - 任务还是 `DRAFT`：先按 `docs/tasks/TEMPLATE.md` 和现有胶囊的格式写第一轮胶囊（`attempt-01.md`，`READY`）。修改白名单、定向验证、停止条件都要写清楚。然后把任务改成 `READY`、`current_attempt: 01`，同步 TASK_LIST 那一行。
-2. **执行**：只改胶囊白名单里的文件。最小改动，不顺手重构。
-3. **验证**：跑胶囊里的定向验证，一律带临时 `XAGENTS_HOME`。收口前再跑一次 `npm run typecheck`、`npm test`、`npm run test:ui`。隔离里 `ps` 报 EPERM 造成的失败单独列出，不算本任务失败。
-4. **自查**：按 ADR-005 判断。
-   - 只有会重复启动执行者、丢失或覆盖主人的改动、越过权限/预算/隔离、让规划半套可见、泄露凭据的问题才算阻塞。
-   - 其余写成 `accepted_note`。
-   - 新发现、但属于别的任务范围的缺口，写进那个任务，不在这里修。
-5. **写记录**：写 `docs/reviews/TASK-0xx/attempt-NN.md`，格式照抄最近的复审记录，`reviewer_role` 写 `executor-self-check`。
-   - 通过：verdict 写 `PASSED_WITH_NOTES`；胶囊改成 `CLOSED`；任务改成 `PASSED_WITH_NOTES`、`current_attempt: none`；同步 TASK_LIST；验收矩阵补一段。
-   - 没通过：verdict 写 `CHANGES_REQUESTED`；写下一轮胶囊 `attempt-(NN+1).md`（`revision_reason: changes_requested`）；同步任务和 TASK_LIST。
-6. **停**：一个任务一轮做完就停，输出报告，等主人或负责人复审。不要接着做下一个任务。
+1. **写胶囊**：按 `docs/tasks/TASK-xxx.md` 写 `docs/execution/TASK-xxx/attempt-NN.md`（格式照抄最近的胶囊，例如 `docs/execution/TASK-067/attempt-01.md`）。白名单要先 grep 查清：新增一种选手、一类状态时，全仓按厂商/隔离写的 if 链都要列进来（TASK-061 第 1 轮就是漏了这个）。任务说明改为 `READY`、`current_attempt` 指向新胶囊，同步 TASK_LIST。
+2. **校验规划**：两套都要过，再派活：
+   - `./bin/xagents plan verify captain-agents`（工作台权威；唯一允许的错误是 TASK-033 那条老问题，见交接说明）
+   - `python3 ~/.codex/skills/architect-pm-handoff/scripts/validate_handoff_artifacts.py --repo . --mode dispatch --task docs/tasks/TASK-xxx.md --capsule docs/execution/TASK-xxx/attempt-NN.md`
+3. **派活**：按上面“派活步骤”在后台启动，等 `.exit` 出现再复审。
+4. **复审**：看实际 diff，不只看报告；在隔离外复跑胶囊里的定向验证，收口前跑一次全量（`npm run typecheck`、`npm test`、`npm run test:ui`，带临时 `XAGENTS_HOME`）。执行者在隔离里跑不了 `ps` 的用例，负责人要在隔离外补跑。
+5. **写复审记录** `docs/reviews/TASK-xxx/attempt-NN.md`（格式照抄最近的），再用 `--mode review` 校验一遍：
+   - 通过：verdict 写 `PASSED_WITH_NOTES` 或 `PASSED`，`task_status` 一律写 `PASSED`，`next_action: none`；胶囊改成 `CLOSED`；任务说明和 TASK_LIST 写复审结论、`current_attempt: none`。
+   - 要返工：verdict 写 `CHANGES_REQUESTED`，`task_status: READY_FOR_CORRECTION`；有 active finding 时 `next_action: correction`、下一轮胶囊 `revision_reason: changes_requested`；只是执行者停在半路（没有新问题）时用 `checkpoint_resume`。**任务说明和 TASK_LIST 的状态要写回 `READY`**，否则平台认为不可派发。
+6. **止损**：只有五类问题算阻塞（重复执行、丢改动、越权、规划半套可见、泄露凭据）；返工满 5 轮必须收口或拆分；对不上验收标准的发现另开任务。
 
 ## 硬性禁止
 
-- 不提交、不 push、不用 `git stash`、不回滚别人的未提交改动、不整文件覆盖。
-- 不放宽任何安全规则：AGENTS.md 安全底线、能力门、项目自动发布授权（缺省关闭）、预算、隔离。
-- 不联网，不启动真实选手或真实负责人，不做收费调用。需要真实环境的验证，写进 `docs/release-checklist.md`。
-- 同一任务返工满 5 轮：停下，不再开新轮，在报告里给出“按已证明范围收口”或“拆分”的建议。
+- 不提交、不 push（主人自己提交）；不放宽任何安全规则（AGENTS.md 安全底线、能力门、项目自动发布授权缺省关闭、额度停派、隔离、强度底线）。
+- 不联网、不做收费调用、不启动真实选手；需要真实环境的验证写进 `docs/release-checklist.md`。
+- 受保护的测试（复审记录里写明“不许改”的）一行都不能改；有意的行为变化导致旧断言要改时，由负责人在复审记录里写明决定，再派一轮只改那一处。
 
 ## 什么时候必须停下来问主人
 
-- 要改白名单外的文件，或者改动文件数超过胶囊上限。
-- 要改产品行为才能让测试通过，而胶囊没允许。
-- 碰到架构选择（例如 TASK-051 的 ADR-006）、新依赖、新权限或凭据。
-
-## 报告格式（每轮结束输出，中文）
-
-- 做了哪个任务、哪一轮，结果是 `completed`、`partial` 还是 `blocked`。
-- 改了哪些文件；每个修复的原因和改法。
-- 每条验证命令的结果（PASS / FAIL / NOT_RUN），以及是否覆盖了最新代码。
-- 写了或改了哪些文档（复审记录、胶囊、任务状态）。
-- 下一步建议：下一个该做的任务，或者需要主人决定的事。
+- 架构选择（TASK-051 的 ADR-006）、新依赖、新权限或凭据。
+- 要放宽规则才能往下走。

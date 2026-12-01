@@ -27,7 +27,7 @@
 F-19 转 TASK-054（P1）。TASK-043 的前置条件 045、046 现在都满足了。
 
 ## 下一状态
-- task_status: `PASSED_WITH_NOTES`
+- task_status: `PASSED`
 - next_action: `none`
 - next_capsule: `none`
 - active_findings_for_next_attempt: `none`

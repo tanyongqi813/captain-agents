@@ -29,7 +29,7 @@
 | [TASK-023](tasks/TASK-023.md) | 负责人切换与诊断角色澄清 | PASSED | P1 | Medium | TASK-022 | none |
 | [TASK-024](tasks/TASK-024.md) | 规划共享契约与安全迁移校对 | PASSED | P1 | High | TASK-023 | none |
 | [TASK-025](tasks/TASK-025.md) | 直接消费执行胶囊派活 | PASSED | P1 | High | TASK-024 | none |
-| [TASK-026](tasks/TASK-026.md) | 项目内与跨项目授权并行队列 | IN_PROGRESS | P1 | High | TASK-025, TASK-027, TASK-028, TASK-029, TASK-030 | attempt-16 |
+| [TASK-026](tasks/TASK-026.md) | 项目内与跨项目授权并行队列（冻结） | DRAFT | P1 | High | TASK-025, TASK-027, TASK-028, TASK-029, TASK-030 | none |
 | [TASK-027](tasks/TASK-027.md) | 单负责人复审与人工等价交接 | PASSED | P1 | High | TASK-025, TASK-039, TASK-040 | none |
 | [TASK-028](tasks/TASK-028.md) | 规划事务、审计链与认领租约 | PASSED_WITH_NOTES | P1 | High | TASK-027 | none |
 | [TASK-029](tasks/TASK-029.md) | 有序写手回退与最终失败通知 | PASSED_WITH_NOTES | P1 | High | TASK-027, TASK-028 | none |
@@ -46,7 +46,7 @@
 | [TASK-040](tasks/TASK-040.md) | 增量执行胶囊编译与边界继承 | PASSED | P1 | High | TASK-039 | none |
 | [TASK-041](tasks/TASK-041.md) | 桌面显式启用负责人复审流程 | PASSED | P1 | High | TASK-027 | none |
 | [TASK-042](tasks/TASK-042.md) | 负责人决定与待处理胶囊的只读展示 | PASSED | P1 | High | TASK-027, TASK-041 | none |
-| [TASK-043](tasks/TASK-043.md) | 前置解除后的自动规划与激活 | DRAFT | P1 | High | TASK-045, TASK-046 | none |
+| [TASK-043](tasks/TASK-043.md) | 前置解除后的自动规划与激活（多项目、每项目一条线） | DRAFT | P1 | High | TASK-045, TASK-046 | none |
 | [TASK-044](tasks/TASK-044.md) | 已通过任务的旧无人看守记录归档 | DRAFT | P2 | Medium | TASK-042 | none |
 | [TASK-045](tasks/TASK-045.md) | 修复胶囊自动续跑与执行器回退 | PASSED_WITH_NOTES | P1 | High | TASK-028 | none |
 | [TASK-046](tasks/TASK-046.md) | 拆分子任务模型与自动汇合 | PASSED_WITH_NOTES | P1 | High | TASK-045 | none |
@@ -58,14 +58,21 @@
 | [TASK-052](tasks/TASK-052.md) | 拆分无人看守推进器 | DRAFT | P2 | Medium | TASK-045 | none |
 | [TASK-053](tasks/TASK-053.md) | 测试基线修复 | PASSED_WITH_NOTES | P1 | Low | none | none |
 | [TASK-054](tasks/TASK-054.md) | 拆分子任务恢复现场失效时转交主人 | DRAFT | P1 | Medium | TASK-053 | none |
-| [TASK-055](tasks/TASK-055.md) | 成本资料页面与专用桥迁入主仓 | DRAFT | P1 | High | TASK-053 | none |
-| [TASK-056](tasks/TASK-056.md) | 本地预算双账本接入派发与运行 | DRAFT | P1 | High | TASK-055 | none |
+| [TASK-055](tasks/TASK-055.md) | 成本资料页面与专用桥迁入主仓（主人已取消） | BLOCKED | P1 | High | TASK-053 | none |
+| [TASK-056](tasks/TASK-056.md) | 本地预算双账本接入派发与运行（主人已取消） | BLOCKED | P1 | High | TASK-055 | none |
 | [TASK-057](tasks/TASK-057.md) | 停滞看管接入生产 | DRAFT | P1 | High | TASK-053 | none |
 | [TASK-058](tasks/TASK-058.md) | 通道探测手动入口与审批时钟 | DRAFT | P2 | Medium | TASK-053 | none |
-| [TASK-059](tasks/TASK-059.md) | 命令行按执行胶囊派活 | READY | P1 | Medium | TASK-053 | attempt-01 |
+| [TASK-059](tasks/TASK-059.md) | 命令行按执行胶囊派活 | PASSED_WITH_NOTES | P1 | Medium | TASK-053 | none |
 | [TASK-060](tasks/TASK-060.md) | Claude Code 选手真机探针 | PASSED_WITH_NOTES | P1 | High | none | none |
-| [TASK-061](tasks/TASK-061.md) | Claude Code 选手接入 | DRAFT | P1 | High | TASK-060, TASK-053 | none |
-| [TASK-062](tasks/TASK-062.md) | 自动负责人可选 Claude Code | DRAFT | P1 | High | TASK-061, TASK-052 | none |
+| [TASK-061](tasks/TASK-061.md) | Claude Code 选手接入 | PASSED_WITH_NOTES | P1 | High | TASK-060, TASK-053 | none |
+| [TASK-062](tasks/TASK-062.md) | 自动负责人可选 Claude Code | DRAFT | P1 | High | TASK-061, TASK-067, TASK-052 | none |
+| [TASK-063](tasks/TASK-063.md) | 进程回收测试在全量并发下稳定通过 | PASSED_WITH_NOTES | P1 | Low | none | none |
+| [TASK-064](tasks/TASK-064.md) | 新项目规划必须通过工作台校验 | PASSED_WITH_NOTES | P1 | Low | none | none |
+| [TASK-065](tasks/TASK-065.md) | 规划技能纳入仓库并与工作台契约同步 | DRAFT | P2 | Medium | none | none |
+| [TASK-066](tasks/TASK-066.md) | 按胶囊派活可以选派活起点 | DRAFT | P2 | Medium | none | none |
+| [TASK-067](tasks/TASK-067.md) | Claude Code 选手登录、续接与设置页名单修正 | PASSED_WITH_NOTES | P1 | Medium | TASK-061 | none |
+| [TASK-068](tasks/TASK-068.md) | Codex 额度显示读到旧数据 | DRAFT | P2 | Medium | none | none |
+| [TASK-069](tasks/TASK-069.md) | 桌面应用里的无人看守授权页 | DRAFT | P1 | Medium | TASK-043 | none |
 
 ## 当前阶段
 
@@ -77,9 +84,12 @@
 - 执行顺序：
   1. ~~TASK-028 attempt-29~~：2026-11-30 已收口为 `PASSED_WITH_NOTES`，定向测试 183/183 通过。[复审记录](reviews/TASK-028/attempt-29.md)
   2. ~~收口盘点~~（2026-11-30 完成）：045、029、046、031～035、036（离线部分）、037、038（离线部分）整项收为 `PASSED_WITH_NOTES`。018 的成果还在原副本，拆成 055、056 接替，原任务标 `BLOCKED`。剩余缺口另开 053～058。
-  3. 接下来（同时最多 3 个）：TASK-053 测试基线 → TASK-052 拆分推进器 / TASK-054 / TASK-057 → TASK-055 → TASK-056 → TASK-043 → TASK-026 → TASK-058。
+  3. 接下来（同时最多 3 个）：TASK-053 测试基线 → TASK-052 拆分推进器 / TASK-054 / TASK-057 → TASK-043 → TASK-058。（2026-11-30 主人定：成本这条线 018/055/056 取消；026 冻结回草稿，030 保持草稿。）
   4. TASK-051（单一权威记录）在 052 之后做，动手前先写 ADR-006，由主人确认。
   - Claude Code 当负责人（[ADR-007](decisions/ADR-007-claude-code-lead.md)，2026-11-30 主人定两种都要）：已用 `xagents connect claude` 接入。053 之后先做 059（命令行按胶囊派活）；060 真机探针可以并行，由负责人在隔离外跑；接着 061 → 062（062 等 052 拆完）。
+  - 规划技能（2026-11-30）：`~/.claude/skills/architect-pm-handoff` 是指向 Codex 那份的链接，两边共用；技能的自动提交和自动 push 已关闭，由主人提交。新项目规划必须通过 `xagents plan verify`，写进共享规矩见 TASK-064。同日给技能补了复审止损（与 ADR-005 一致）、通过后的状态写法、有工作台时只走 xagents 派活；技能纳入仓库并与契约同步见 TASK-065。
+  - **开发通道（主人 2026-11-30 定）**：工作台完整落地前，本项目的开发只用 Codex 和 Cursor，由负责人直接调用命令行（`codex exec` 加 `workspace-write`、`cursor-agent -p` 加 `--sandbox enabled`），在主工作区改动，负责人复审并在隔离外复跑测试。这是对常驻规矩“派活一律用 xagents”的明确例外；落地后再切到 xagents。Cursor 只用主人设置里开着的模型（目前是 Grok 4.7）。
+  - **2026-12-01 交接**：负责人从 Claude Code 交给 Codex，先读 [交接说明](implementation/2026-12-01-lead-handoff.md)。
   - Codex 按 [执行手册](implementation/2026-11-30-codex-runbook.md) 一次推进一个任务。
 
 - 2026-11-03实际恢复推进：046 current13正常独立子执行/共享预算/安全隔离/独立汇合已接，F-15已修；029 current07正常CLI候选回退与网络快照保持。整体未完成，不标整Task PASSED。剩余范围和统一复审检查点见 implementation/2026-11-03-remaining-delivery.md；下一首要子correct/有界运行恢复，再按真实依赖推进043/026。

@@ -28,7 +28,7 @@
 已复核。TASK-061 的前置条件之一已满足，还要等 TASK-053。
 
 ## 下一状态
-- task_status: `PASSED_WITH_NOTES`
+- task_status: `PASSED`
 - next_action: `none`
 - next_capsule: `none`
 - active_findings_for_next_attempt: `none`

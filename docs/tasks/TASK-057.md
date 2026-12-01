@@ -16,6 +16,12 @@
 ## 架构设计
 TASK-038 已有离线的判定、消费和回交（`src/core/execution-guard-loop.ts` 等），但缺省策略不动作，也没有生产消费者。本任务做三件事：给出保守的缺省阈值（并写明依据）；在设置里加开关，缺省关闭；把看管接进 runner 的生命周期（随任务启动和结束），出错时先停选手（AGENTS.md 安全底线）。
 
+已确认的事实（2026-12-01）：
+- `src/core/execution-guard-loop.ts::watchOfflineExecution` 现在只接受 `mode: 'offline_fixture'` 加替身执行者，文件开头注释写明“不从应用启动/runner定时器自动启用”；没有任何生产代码导入它。
+- 进展判定在 `src/core/execution-progress.ts`（TASK-037），停止/回交在 `src/core/execution-guard-consumer.ts`（TASK-038），两者都已通过，不要改它们的判定和回交规则。
+- 目前只有 Cursor 有进展观察器（`CursorProgressObserver`）。先只对 Cursor 开放，其他选手关着时零动作，在报告里写明。
+- 主人策略在 `src/core/policy.ts`，设置在 `src/core/settings.ts`；新开关缺省关闭，只能收窄不能放宽。
+
 ## 兼容要求
 关闭时行为和现在完全一样；Windows 上进程处理走 `platform.ts`。
 

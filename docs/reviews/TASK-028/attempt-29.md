@@ -32,7 +32,7 @@
 已复核。解除 TASK-045、TASK-029 的正式依赖，下一步做收口盘点，然后推进 TASK-045。
 
 ## 下一状态
-- task_status: `PASSED_WITH_NOTES`
+- task_status: `PASSED`
 - next_action: `none`
 - next_capsule: `none`
 - active_findings_for_next_attempt: `none`

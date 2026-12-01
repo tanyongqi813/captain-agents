@@ -1,11 +1,15 @@
 # TASK-055 — 成本资料页面与专用桥迁入主仓
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `BLOCKED`
 - priority: `P1`
 - difficulty: `High`
 - dependencies: `TASK-053[PASSED|PASSED_WITH_NOTES]`
 - current_attempt: `none`
+
+## 已取消（主人 2026-11-30）
+
+现阶段不需要成本资料和本地预算这条线（TASK-056 同时取消），本任务不派发。每日金额账本和上限（TASK-033～035）已经完成，不受影响。契约里没有“已取消”状态，所以标为 `BLOCKED`；以后需要时重新评估。
 
 ## 业务结果
 主人能在桌面应用的设置里看到并保存成本资料（价格、人工经验、额度未知时的本地预算）。保存走核心的整份比对写入（CAS），两处同时保存只有一份成功。
