@@ -24,15 +24,16 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 
 function sumUsage(rounds: { usage?: Usage }[]): Usage | undefined {
-  let read = 0, cached = 0, out = 0, cacheWrite = 0, found = false, write = false;
+  let read = 0, cached = 0, out = 0, cacheWrite = 0, costUsd = 0, found = false, write = false, cost = false;
   for (const round of rounds) {
     if (!round.usage) continue;
     found = true;
     read += round.usage.read; cached += round.usage.cached; out += round.usage.out;
     if (round.usage.cacheWrite !== undefined) { write = true; cacheWrite += round.usage.cacheWrite; }
+    if (round.usage.costUsd !== undefined) { cost = true; costUsd += round.usage.costUsd; }
   }
   if (!found) return undefined;
-  return write ? { read, cached, out, cacheWrite } : { read, cached, out };
+  return { read, cached, out, ...(write ? { cacheWrite } : {}), ...(cost ? { costUsd } : {}) };
 }
 
 export function sessionFromOutput(who: Job['who'], raw: string): string | undefined {
@@ -51,6 +52,10 @@ export function sessionFromOutput(who: Job['who'], raw: string): string | undefi
     }
     if (isolation === 'kimi') {
       const id = row?.type === 'session.resume_hint' && typeof row.session_id === 'string' ? row.session_id : undefined;
+      if (id && SESSION_RE.test(id)) return id;
+    }
+    if (isolation === 'claude') {
+      const id = typeof row?.session_id === 'string' ? row.session_id : undefined;
       if (id && SESSION_RE.test(id)) return id;
     }
     if (isolation === 'cursor') {

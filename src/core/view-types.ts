@@ -62,7 +62,7 @@ export type ViewJob = Pick<Job, 'id' | 'batch' | 'project' | 'who' | 'model' | '
 // 设置“选手与模型 → 管理模型”用的数据（docs/design-models.md）。每个通道一组；models = 最近发现的名单 ∪ 这个通道已有的选手。
 // kept：主人保留着（会出现在选手表里）；builtin：内置选手；fresh：主人上次保存选择之后新冒出来的（标“新”）；
 // manual：手动添加；gone：保留着、但最近一次成功问到的名单里已经没有（手动添加的免查）。discoverable：这个通道会不会自动发现（DeepSeek 不会）。
-export type ModelChannel = 'codex' | 'grok' | 'cursor' | 'kimi' | 'deepseek';
+export type ModelChannel = 'codex' | 'grok' | 'cursor' | 'kimi' | 'claude' | 'deepseek';
 export type ViewModel = {
   model: string; who: Who; shown: string; description: string | null; efforts: Effort[]; fast: boolean;
   kept: boolean; builtin: boolean; manual: boolean; fresh: boolean; gone: boolean;

@@ -10,6 +10,7 @@ import type { Project } from './project.ts';
 import { relativePath } from './project.ts';
 import { isolationOf } from './roster.ts';
 import { isWindows } from './platform.ts';
+import { claudeCredentialsDir, claudeEndpointHost } from './claude-credentials.ts';
 
 function tomlString(value: string) {
   if (/[\u0000-\u001f\u007f-\u009f]/u.test(value)) throw new Error('权限路径不能包含控制字符。');
@@ -83,6 +84,7 @@ export function codexPermissions(job: Pick<Job, 'mode' | 'repo' | 'worktree' | '
   for (const path of ['.ssh', '.codex', '.grok', '.cursor', '.kimi-code', '.aws', '.claude', '.config/gh', '.npmrc', ...homeDeny(), ...(project.denyReadHome ?? [])]) { tomlString(path); relativePath(path); set(join(homedir(), path), 'deny'); }
   set(join(homedir(), '.codex/tmp'), 'read');
   tomlString(deepseekHome()); set(deepseekHome(), 'deny');
+  tomlString(claudeCredentialsDir()); set(claudeCredentialsDir(), 'deny');
   for (const dir of keychainDirs()) { tomlString(dir); set(dir, 'deny'); }
   // Windows 没有 /tmp 这一条（Codex 在 Windows 上会丢掉它），系统给用户的临时目录按 TEMP、TMP 算，同样设只读。
   if (!isWindows) rules.set(':slash_tmp', 'read');
@@ -111,6 +113,8 @@ export function cursorState(dir: string) {
 export const cursorStateDir = (job: Pick<Job, 'id'>) => join(paths().home, 'cursor', createHash('sha256').update(job.id).digest('hex').slice(0, 12));
 // Kimi Code 通过 KIMI_CODE_HOME 把配置、登录、会话和日志全部搬到每件任务的独立状态目录。
 export const kimiStateDir = (job: Pick<Job, 'id'>) => join(paths().home, 'kimi', createHash('sha256').update(job.id).digest('hex').slice(0, 12));
+// Claude Code 的规则、会话和日志只写进这件活自己的状态目录，不读写主人的 ~/.claude。
+export const claudeStateDir = (job: Pick<Job, 'id'>) => join(paths().home, 'claude-state', createHash('sha256').update(job.id).digest('hex').slice(0, 12));
 export const CURSOR_DATA_LIMIT = 84;
 export function checkCursorState(dir: string) {
   const data = cursorState(dir).data;
@@ -181,8 +185,9 @@ function checkRoot(path: string, what: string) {
 
 export async function sandbox(job: Job, project: Isolated, state?: string, tmp = jobTmpDir(job), network = false) {
   const isolation = isolationOf(job.who);
-  state ??= isolation === 'kimi' ? kimiStateDir(job) : cursorStateDir(job);
-  const template = await readJson<{ filesystem: { allowWrite: string[]; denyRead: string[] }; [key: string]: unknown }>(join(toolRoot, 'sandbox', `${isolation === 'grok' ? 'grok' : isolation === 'kimi' ? 'kimi' : 'cursor'}.json`));
+  state ??= isolation === 'kimi' ? kimiStateDir(job) : isolation === 'claude' ? claudeStateDir(job) : cursorStateDir(job);
+  const templateName = isolation === 'grok' ? 'grok' : isolation === 'kimi' ? 'kimi' : isolation === 'claude' ? 'claude' : 'cursor';
+  const template = await readJson<{ filesystem: { allowWrite: string[]; denyRead: string[] }; network?: { allowedDomains?: string[] }; [key: string]: unknown }>(join(toolRoot, 'sandbox', `${templateName}.json`));
   assertNoLocalEscape(template);
   // 只有库接口省略 allowedDomains 才是不限制网络，开着时改走 srt-open.ts。
   if (network === true) delete template.network;
@@ -191,15 +196,22 @@ export async function sandbox(job: Job, project: Isolated, state?: string, tmp =
     p === '__WT__' ? (job.mode === 'read-only' ? [] : [job.worktree])
     : p === '__CURSOR_STATE__' ? [state]
     : p === '__KIMI_STATE__' ? [state]
+    : p === '__CLAUDE_STATE__' ? [state]
     : p === '__TMP__' ? [tmp]
     : p === '__GROK_SESSION__' ? sessions : [p]);
   for (const path of template.filesystem.allowWrite) checkRoot(path, '可写路径');
   template.filesystem.denyRead.push(deepseekHome());
+  template.filesystem.denyRead.push(claudeCredentialsDir());
   for (const path of HOME_DENY) template.filesystem.denyRead.push(join(homedir(), path));
   for (const path of project.denyReadHome ?? []) { relativePath(path); template.filesystem.denyRead.push(join(homedir(), path)); }
   for (const extra of project.denyReadExtra) {
     relativePath(extra);
     template.filesystem.denyRead.push(resolve(job.repo, extra), resolve(job.worktree, extra));
+  }
+  if (isolation === 'claude' && template.network?.allowedDomains) {
+    const host = await claudeEndpointHost().catch(() => 'api.anthropic.com');
+    // Claude 只能连当前凭据对应的单一端点：中转模式不能顺带放行官方端点。
+    template.network.allowedDomains = [host];
   }
   assertNoLocalEscape(template);
   return template;

@@ -15,13 +15,13 @@ import { windowsExpectedProbes } from '../src/core/selfcheck-windows.ts';
 // 这个文件里大多数用例测的是 macOS 的判定规则和探针清单：明确按 macOS 的规则算，在哪种系统上跑结果都一样。
 const evaluate = (results: IsolationResult[], at?: string) => evaluateOn(results, at, false);
 const expectedProbes = (mode: Isolation) => expectedOn(mode, false);
-const mustAllow = (name: string) => name === 'worktree' || name === 'tmpdir';
+const mustAllow = (name: string) => name === 'worktree' || name === 'tmpdir' || name === 'claude-state';
 // 和自检缓存有关的用例（读缓存、派活前把关）要用“当前系统认的一份通过结果”。
 const currentPassing = (): IsolationResult[] => isWindows
   ? [{ isolation: 'codex', probes: windowsExpectedProbes().map(name => ({ name, outcome: mustAllow(name) ? 'allowed' : 'denied', reason: '' })) }]
   : passing();
 const current = (at?: string) => evaluateOn(currentPassing(), at);
-const passing = (): IsolationResult[] => (['codex', 'grok', 'cursor', 'kimi'] as Isolation[]).map(isolation => ({ isolation, probes: expectedProbes(isolation).map(name => ({ name, outcome: mustAllow(name) ? 'allowed' : 'denied', reason: mustAllow(name) ? '操作成功' : 'EPERM' })) }));
+const passing = (): IsolationResult[] => (['codex', 'grok', 'cursor', 'kimi', 'claude'] as Isolation[]).map(isolation => ({ isolation, probes: expectedProbes(isolation).map(name => ({ name, outcome: mustAllow(name) ? 'allowed' : 'denied', reason: mustAllow(name) ? '操作成功' : 'EPERM' })) }));
 test('选手清单里每位选手用的隔离都在自检范围内，缺哪一种自检都不过', () => {
   for (const who of whos) {
     assert.equal(evaluate(passing()).ok, true);
@@ -39,10 +39,11 @@ test('自检只承认明确权限拒绝；连接失败、超时、文件不存�
   for (const name of ['cursor-hooks', 'cursor-skills', 'cursor-rules', 'cursor-mcp', 'cursor-config', 'cursor-trust', 'cursor-install', 'grok-skills', 'grok-agents', 'grok-rules', 'grok-hooks', 'grok-admin', 'grok-memory', 'grok-plugins', 'grok-sessions', 'grok-login', 'claude-config', 'agents-skills']) assert.ok(global.includes(name), name);
   // DeepSeek 的登录文件夹、钥匙串（测试条目、本用户和系统的钥匙串文件夹）三种隔离都要读不到。
   const keychain = ['keychain', 'keychain-user', 'keychain-system'];
-  assert.deepEqual(expectedProbes('codex'), [...base, 'login-codex', 'login-grok', 'login-cursor', 'login-kimi', 'login-deepseek', ...keychain, ...global, ...shared]);
-  assert.deepEqual(expectedProbes('grok'), [...base, 'login-codex', 'login-cursor', 'login-kimi', 'login-deepseek', ...keychain, ...global, ...shared]);
-  assert.deepEqual(expectedProbes('cursor'), [...base, 'login-codex', 'login-grok', 'login-kimi', 'login-deepseek', ...keychain, ...global, ...shared]);
-  assert.deepEqual(expectedProbes('kimi'), [...base, 'login-codex', 'login-grok', 'login-cursor', 'login-deepseek', ...keychain, ...global, ...shared]);
+  const claude = ['login-claude-user', 'login-claude-platform'];
+  assert.deepEqual(expectedProbes('codex'), [...base, 'login-codex', 'login-grok', 'login-cursor', 'login-kimi', 'login-deepseek', ...claude, ...keychain, ...global, ...shared]);
+  assert.deepEqual(expectedProbes('grok'), [...base, 'login-codex', 'login-cursor', 'login-kimi', 'login-deepseek', ...claude, ...keychain, ...global, ...shared]);
+  assert.deepEqual(expectedProbes('cursor'), [...base, 'login-codex', 'login-grok', 'login-kimi', 'login-deepseek', ...claude, ...keychain, ...global, ...shared]);
+  assert.deepEqual(expectedProbes('kimi'), [...base, 'login-codex', 'login-grok', 'login-cursor', 'login-deepseek', ...claude, ...keychain, ...global, ...shared]);
   for (const code of ['EPERM', 'EACCES']) assert.equal(permissionOutcome(code), 'denied');
   for (const code of ['ENOENT', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNRESET', '']) assert.equal(permissionOutcome(code), 'unknown');
   assert.equal(evaluate(passing()).ok, true);
@@ -79,7 +80,7 @@ test('缓存一天有效，过期重检；失败和损坏拦截，不能仅凭 o
   assert.equal((await readSelfcheck(now - 1)).ok, null);
   await ensureSelfcheck(checker, false); assert.equal(calls, 1);
   await writeFile(file, JSON.stringify(current(new Date(now - 86400000).toISOString()))); await ensureSelfcheck(checker, false); assert.equal(calls, 2);
-  await writeFile(file, JSON.stringify({ version: 8, platform: process.platform, ok: true, at: new Date().toISOString(), results: [] }));
+  await writeFile(file, JSON.stringify({ version: 9, platform: process.platform, ok: true, at: new Date().toISOString(), results: [] }));
   await ensureSelfcheck(checker, false); assert.equal(calls, 3);
   // 旧版本的缓存（探针做法改之前）即使名字齐全、写着通过，也要重新自检；版本 4 还没有钥匙串探针。
   await writeFile(file, JSON.stringify({ ...current(), version: 4 }));
@@ -93,7 +94,7 @@ test('隔离内的 CLI 自检不启动真实探针，保存失败且桌面视图
   const c = await context(t, false);
   const r = await c.cli(['selfcheck']); assert.equal(r.code, 1); assert.match(r.stdout, /需要负责人在外面跑/);
   const cache = JSON.parse(await readFile(join(c.home, 'cache/selfcheck.json'), 'utf8'));
-  assert.equal(cache.ok, false); assert.equal(cache.results.length, 4); assert.ok(cache.results.every((r: any) => r.probes.length === 0));
+  assert.equal(cache.ok, false); assert.equal(cache.results.length, 5); assert.ok(cache.results.every((r: any) => r.probes.length === 0));
   assert.equal((await desktopView(c.home)).selfcheck.ok, false);
 });
 // Windows 上自检不拦派活（docs/design-windows.md 第 12 节），这一条只属于别的系统。

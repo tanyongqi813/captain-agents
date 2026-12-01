@@ -47,6 +47,7 @@ export class StreamParser {
   private toolFailures = 0;
   private protocolErrors = 0;
   private metadataFallback = false;
+  private reportedError = false;
   private pathImplementation: typeof nodePath;
 
   // 输出格式跟着隔离走（同一家命令行的几位选手格式一样），不按选手名写死。
@@ -176,7 +177,21 @@ export class StreamParser {
         const id = text(row.tool_call_id) || text(row.id);
         this.tool(id, true, at);
       }
-    } else {
+    } else if (this.format === 'claude') {
+      this.fallback = text(row.result);
+      if (this.fallback) this.add('say', this.fallback, at);
+      if (row.is_error === true) { this.reportedError = true; this.protocolErrors++; }
+      if (row.usage) {
+        const u = object(row.usage), cacheWrite = count(u.cache_creation_input_tokens);
+        this.usage = {
+          read: count(u.input_tokens) + count(u.cache_read_input_tokens) + cacheWrite,
+          cached: count(u.cache_read_input_tokens), out: count(u.output_tokens),
+          ...(cacheWrite ? { cacheWrite } : {}),
+          ...(typeof row.total_cost_usd === 'number' && Number.isFinite(row.total_cost_usd) && row.total_cost_usd >= 0 ? { costUsd: row.total_cost_usd } : {}),
+        };
+        this.revision++;
+      }
+    } else if (this.format === 'cursor') {
       if (row.type === 'tool_call') {
         if (row.subtype === 'started' || row.subtype === 'completed') this.tool(row.call_id, row.subtype === 'completed', at);
         this.tailText = '';
@@ -202,7 +217,7 @@ export class StreamParser {
           this.usage = { read: count(u.inputTokens) + count(u.cacheReadTokens) + count(u.cacheWriteTokens), cached: count(u.cacheReadTokens), cacheWrite: count(u.cacheWriteTokens), out: count(u.outputTokens) }; this.revision++;
         }
       }
-    }
+    } else this.protocolErrors++;
   }
   private line(line: string, at: string) {
     let value;
@@ -226,8 +241,9 @@ export class StreamParser {
     for (const [id, span] of this.tools) if (span.to === undefined) this.tool(id, true, at);
   }
   result(final = '') {
-    const report = this.format === 'codex' ? final : this.format === 'grok' || this.format === 'kimi' ? (this.tailText.trim() ? this.tailText : this.allText) : (this.tailText.trim() ? this.tailText : this.fallback);
-    return { report: report.trim(), usage: this.usage, activity: this.activity.slice(), lastActivityAt: this.activity.at(-1)?.at };
+    const report = this.format === 'codex' ? final : this.format === 'grok' || this.format === 'kimi' ? (this.tailText.trim() ? this.tailText : this.allText)
+      : this.format === 'claude' ? this.fallback : (this.tailText.trim() ? this.tailText : this.fallback);
+    return { report: report.trim(), usage: this.usage, activity: this.activity.slice(), lastActivityAt: this.activity.at(-1)?.at, failed: this.reportedError };
   }
   trace(promptBytes?: number): DispatchTrace {
     return {

@@ -61,6 +61,16 @@ export const fixtureView = (): View => ({
       model: 'K2.8 Preview',
       icon: 'kimi'
     },
+    'claude-opus': {
+      name: 'Claude Code · Opus',
+      model: 'Claude Opus 5.5',
+      icon: 'claude'
+    },
+    'claude-sonnet': {
+      name: 'Claude Code · Sonnet',
+      model: 'Claude Sonnet 5.5',
+      icon: 'claude'
+    },
     deepseek: {
       name: 'DeepSeek',
       model: '模型',

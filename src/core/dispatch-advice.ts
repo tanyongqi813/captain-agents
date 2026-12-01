@@ -154,9 +154,11 @@ function budgetStanding(who: Who, budgets: readonly AdviceBudget[], amount: numb
 export function dispatchAdvice(input: DispatchAdviceInput): DispatchAdvice {
   const now = Date.parse(input.now);
   const notes: string[] = [];
+  // 主人关掉的选手不是候选，不参与共享池、预算、币种和等待/求助判断。
+  const enabledWhos = keptWhos.filter(who => isWho(who) && input.workers[who]?.enabled === true);
   if (input.sunk) notes.push(`已耗成本 ${input.sunk.amount} ${input.sunk.currency} 单独保留，不拿它决定要不要继续`);
   for (const budget of input.budgets ?? []) {
-    const names = keptWhos.filter(who => vendorOf(who) === budget.channel && budget.models.some(model => knownModels(who).includes(model))).map(who => spec(who).name);
+    const names = enabledWhos.filter(who => vendorOf(who) === budget.channel && budget.models.some(model => knownModels(who).includes(model))).map(who => spec(who).name);
     if (budget.source === 'relay') notes.push(`${names.join('、') || budget.account} 的中转费用单独计算，不能套官方套餐`);
     if (budget.kind === 'subscription' || budget.kind === 'package') notes.push(`${names.join('、') || budget.account} 的官方额度按窗口百分比展示，不把月费折成单次费用`);
     if (budget.kind === 'usage' && names.length > 1) notes.push(`付款账户 ${budget.account} 的余额由 ${names.join('、')} 共用`);
@@ -171,23 +173,21 @@ export function dispatchAdvice(input: DispatchAdviceInput): DispatchAdvice {
     if (row.shared) notes.push(`${spec(row.who).name} 的额度差值来自共享池，不能摊成单任务成本`);
   }
   const activeJobs = input.jobs.filter(active);
-  const candidates = keptWhos.filter(isWho).map(who => {
-    const same = keptWhos.filter(item => item !== who && poolKey(item) === poolKey(who));
+  const candidates = enabledWhos.map(who => {
+    const same = enabledWhos.filter(item => item !== who && poolKey(item) === poolKey(who));
     const inflight = activeJobs.filter(job => isWho(job.who) && poolKey(job.who) === poolKey(who)).length;
     if (inflight > 1) notes.push(`${quotaPool(who).name} 的${quotaPool(who).label}有多件在途，负担共享，不能把差额算成一件的成本`);
     const samples = comparable(input.samples, who, input.kind);
     const fullCost = costOf(samples);
     const gate = quotaGate(who, input, now);
     const uncertain = [...gate.uncertain];
-    const closed = input.workers[who]?.enabled !== true;
     const missing = input.unavailable?.find(item => item.who === who)?.reason;
     const forward = (input.forward ?? []).find(row => row.who === who);
     const compared = input.mode === 'next' ? forward : fullCost ? { amount: fullCost.high, currency: fullCost.currency } : null;
     const standing = budgetStanding(who, input.budgets ?? [], compared?.amount ?? null, compared?.currency ?? null, gate.gate);
     if (standing.note) uncertain.push(standing.note);
-    if (closed) uncertain.push('主人关掉了这位选手');
     if (missing) uncertain.push(missing);
-    const blocked = closed || !!missing || gate.gate === 'block';
+    const blocked = !!missing || gate.gate === 'block';
     const historicalSeconds = samples.length > 0 && samples.every(item => typeof item.seconds === 'number') ? Math.max(...samples.map(item => item.seconds!)) : null;
     const seconds = input.mode === 'next' ? (forward?.seconds ?? null) : historicalSeconds;
     return {

@@ -359,6 +359,7 @@ export async function startTeam(file: string, options: TeamStartOptions): Promis
   const { workers, archivedProjects, limits, networkAllowed, deepseek } = await readSettings();
   const writer = selection(options.writer), reviewer = selection(options.reviewer);
   if (isolationOf(writer.who) === 'cursor' || isolationOf(reviewer.who) === 'cursor') throw new Error('Cursor 还没实测续接，暂时不能当搭档。请改用 Grok、Codex、Kimi Code 或 DeepSeek。');
+  if (isolationOf(writer.who) === 'claude' || isolationOf(reviewer.who) === 'claude') throw new Error('Claude Code 选手暂不能进小队。');
   if (writer.model === reviewer.model) throw new Error('写手和审查必须是不同的模型，否则容易犯同一种错。请换一位写手或审查。');
   checkChoice(workers, writer); checkChoice(workers, reviewer);
   assertDeepseekAvailable(deepseek, [writer, reviewer].some(choice => vendorOf(choice.who) === 'deepseek'));

@@ -115,7 +115,7 @@ test('三家互不影响，调用参数、协议、空目录与缓存正确；10
   await ensureQuota(options); assert.equal(commands.length, 6);
   const malformed = structuredClone(result); malformed.providers[0].bars = [null as any];
   await writeFile(join(c.home, 'cache/quota.json'), JSON.stringify(malformed)); assert.equal(await readQuotaCache(), null);
-  assert.equal(boardQuota(null).length, 4); assert.equal(boardQuota(null)[0].bars[0].used, null);
+  assert.equal(boardQuota(null).length, 5); assert.equal(boardQuota(null)[0].bars[0].used, null);
 });
 
 test('80% 四家分别拦截，未知用量不拦，快照跨重置/近似/缺失时不报差值', async () => {
@@ -192,8 +192,9 @@ test('CLI 替身查询写缓存；派活拦截在建任务前，force 放行，�
   const c = await context(t); await c.add();
   const marker = join(c.temp, 'queries'), extra = { XAGENTS_QUERY_EXEC: join(fixtures, 'query.ts'), XAGENTS_CODEX_SESSIONS: fixtures, XA_QUERY_MARKER: marker };
   const quota = await c.cli(['quota', '--json'], extra); assert.equal(quota.code, 0, quota.stderr);
-  const data: QuotaSnapshot = JSON.parse(quota.stdout); assert.deepEqual(data.providers.filter(p => p.error).map(p => [p.name, p.error]), [], '四家替身查询都应成功（含 Kimi 的 provider list + 交互 /usage 两段）；偶发失败时这里会写出是哪家、什么错');
-  assert.equal(data.providers.length, 4);
+  const data: QuotaSnapshot = JSON.parse(quota.stdout); assert.deepEqual(data.providers.filter(p => p.error).map(p => [p.name, p.error]), [], '四家替身查询都应成功，Claude 只返回中性的“暂无可查询额度”（含 Kimi 的 provider list + 交互 /usage 两段）；偶发失败时这里会写出是哪家、什么错');
+  assert.equal(data.providers.length, 5);
+  assert.equal(data.providers.find(p => p.icon === 'claude')?.plan, '暂无可查询额度');
   assert.match((await c.cli(['quota'], extra)).stdout, /自家模型池/);
   const before = await snapshot(); before.queriedAt = new Date().toISOString(); quotaBar(before, 'codex')!.used = 80;
   await writeFile(join(c.home, 'cache/quota.json'), JSON.stringify(before));
@@ -347,7 +348,9 @@ test('某一家这次查不到：保留那家上一次的数据和时间，写�
   const third = await queryQuota({ windows: false, ...noKimi, sessionsDir: join(c.temp, 'missing'), now: later, execute: async () => { throw new Error('坏了'); } });
   await writeFile(join(c.home, 'cache/quota.json'), '{broken');
   const fresh = await queryQuota({ windows: false, ...noKimi, sessionsDir: join(c.temp, 'missing'), now: later, execute: async () => { throw new Error('坏了'); } });
-  assert.ok(fresh.providers.every(p => p.error && p.at === null && p.bars.every(b => b.used === null)));
+  assert.ok(fresh.providers.filter(p => p.icon !== 'claude').every(p => p.error && p.at === null && p.bars.every(b => b.used === null)));
+  assert.deepEqual(fresh.providers.find(p => p.icon === 'claude'), { name: 'Claude Code', icon: 'claude', plan: '暂无可查询额度', at: null,
+    bars: [{ label: '额度', used: null, reset: null }] });
   assert.equal(third.providers[2].error, '坏了'); assert.equal(third.providers[2].bars[0].used, cursor.bars[0].used); // 连续失败仍保留最早那次的数据
   assert.match(formatQuota(fresh), /Codex：查不到/);
   assert.equal(boardQuota(null).every(p => p.failed === undefined && p.at === null), true);

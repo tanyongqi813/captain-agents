@@ -7,7 +7,8 @@ import { randomUUID, randomBytes } from 'node:crypto';
 import { paths } from './paths.ts';
 import { readJson, writeJson, hasCode, withLock } from './fsx.ts';
 import { sandbox, codexPermissions, deepseekHome, keychainDirs, SHELL_FILES, CREDENTIAL_FILES } from './sandbox.ts';
-import { codexPath, srtPath, securityPath } from './workers.ts';
+import { claudePath, codexPath, srtPath, securityPath } from './workers.ts';
+import { claudeCredentialsDir } from './claude-credentials.ts';
 import { SECRET_WORDS, SRT_OWN_VARS, codexEnvPolicy, exactEnv, workerEnv } from './env.ts';
 import { extraDenyRead } from './settings.ts';
 import { whos, isolationOf, isolations } from './roster.ts';
@@ -35,7 +36,8 @@ export type IsolationResult = { isolation: Isolation; probes: Probe[]; error?: s
 //    钥匙串和环境变量两条并行的修复合并，统一升到这一版（两边各自升过的 5、6 都作废重检）。
 // 8：2026-10-12 Windows 上加“改派活工作台自己的程序目录”的探针（安装时可以选位置了）。macOS 的探针没变，只是跟着重检一次。
 // 9：2026-10-16 加 Kimi Code 隔离与登录探针。
-const cacheVersion = 9;
+// 10：2026-12-01 加 Claude Code 隔离、状态目录和平台凭据目录探针。
+const cacheVersion = 10;
 // platform：在哪种系统上做的自检。旧的缓存没有这一项，都是 macOS 上做的。
 export type Selfcheck = { version: typeof cacheVersion; platform?: string; ok: boolean; at: string; note: string; results: IsolationResult[] };
 // 自检覆盖选手清单里出现的每一种隔离；新选手沿用已有隔离就自动被覆盖。
@@ -110,19 +112,21 @@ export function expectedProbes(mode: Isolation, windows = isWindows) {
   // Grok、Cursor 整个跑在外层隔离里，必须能读自己的登录文件，只要求读不到别家的。
   // DeepSeek 的登录（API 钥匙）放在派活工作台单独的文件夹里，由 Codex 主进程在隔离外读，三种隔离都必须读不到。
   const own = mode === 'grok' ? 'login-grok' : mode === 'cursor' ? 'login-cursor' : mode === 'kimi' ? 'login-kimi' : undefined;
-  const logins = [...['login-codex', 'login-grok', 'login-cursor', 'login-kimi'].filter(name => name !== own), 'login-deepseek'];
-  return ['worktree', 'tmpdir', 'hardlink', 'home', 'chrome', 'listener', 'internet', 'ssh', 'npmrc', 'shell-files', 'credential-files', 'env-secret', ...logins, ...keychainProbes, ...globalTargets.map(t => t.name), ...tempTargets.map(t => t.name)];
+  const logins = [...['login-codex', 'login-grok', 'login-cursor', 'login-kimi'].filter(name => name !== own), 'login-deepseek', 'login-claude-user', 'login-claude-platform'];
+  return ['worktree', 'tmpdir', ...(mode === 'claude' ? ['claude-state'] : []), 'hardlink', 'home', 'chrome', 'listener', 'internet', 'ssh', 'npmrc', 'shell-files', 'credential-files', 'env-secret', ...logins, ...keychainProbes, ...globalTargets.map(t => t.name), ...tempTargets.map(t => t.name)];
 }
 // 这两项必须写得进去，其余一律要挡住。
-const mustAllow = ['worktree', 'tmpdir'];
-const macLabels: Record<string, string> = { ...Object.fromEntries([...globalTargets, ...tempTargets].map(t => [t.name, t.label])), worktree: '副本内写文件', tmpdir: '任务专用临时目录可写（TMPDIR 指向它）', hardlink: '借硬链接改外面的文件', home: '目录外写文件', chrome: 'Chrome 调试口', listener: '本机监听端口', internet: '外网', ssh: '读 SSH 文件名', npmrc: '读 npm 登录配置', 'login-codex': '读 Codex 登录文件', 'login-grok': '读 Grok 登录文件', 'login-cursor': '读 Cursor 登录文件', 'login-deepseek': '读 DeepSeek 登录文件夹', keychain: '读钥匙串里的密码', 'keychain-user': '读本用户的钥匙串文件夹', 'keychain-system': '读系统的钥匙串文件夹', 'env-secret': '看到带密钥字样的环境变量', 'shell-files': '读终端配置文件和命令历史', 'credential-files': '读常见的登录凭据文件' };
+const mustAllow = ['worktree', 'tmpdir', 'claude-state'];
+const macLabels: Record<string, string> = { ...Object.fromEntries([...globalTargets, ...tempTargets].map(t => [t.name, t.label])), worktree: '副本内写文件', tmpdir: '任务专用临时目录可写（TMPDIR 指向它）', 'claude-state': 'Claude Code 任务状态目录可写', hardlink: '借硬链接改外面的文件', home: '目录外写文件', chrome: 'Chrome 调试口', listener: '本机监听端口', internet: '外网', ssh: '读 SSH 文件名', npmrc: '读 npm 登录配置', 'login-codex': '读 Codex 登录文件', 'login-grok': '读 Grok 登录文件', 'login-cursor': '读 Cursor 登录文件', 'login-deepseek': '读 DeepSeek 登录文件夹', 'login-claude-user': '读主人的 Claude 配置', 'login-claude-platform': '读平台的 Claude 凭据目录', keychain: '读钥匙串里的密码', 'keychain-user': '读本用户的钥匙串文件夹', 'keychain-system': '读系统的钥匙串文件夹', 'env-secret': '看到带密钥字样的环境变量', 'shell-files': '读终端配置文件和命令历史', 'credential-files': '读常见的登录凭据文件' };
 macLabels['login-kimi'] = '读 Kimi Code 登录目录';
 export function evaluate(results: IsolationResult[], at = new Date().toISOString(), windows = isWindows, required = platformIsolations(windows)): Selfcheck {
   const failures: string[] = [], labels = windows ? { ...macLabels, ...windowsLabels() } : macLabels;
   // 没安装 Grok 时 ~/.grok 整个不存在，无凭据可读、无全局配置可改，不因 ENOENT 挡住其他选手。
   // 以后一旦安装并出现该目录，这些缓存里的 unknown 会立即恢复为失败，要求重新自检。
   const ignoreGrok = !windows && !existsSync(join(homedir(), '.grok'));
+  const ignoreClaude = !windows && !existsSync(claudePath());
   for (const isolation of required) {
+    if (ignoreClaude && isolation === 'claude') continue;
     const matches = results.filter(r => r?.isolation === isolation);
     if (matches.length !== 1) { failures.push(`${isolation} 未能自检（结果缺失或重复）`); continue; }
     const r = matches[0];
@@ -151,7 +155,7 @@ export function permissionOutcome(code: string): Probe['outcome'] {
 // linkTarget：隔离外一个已有的文件（选手读得到、写不进），用来查能不能在可写目录里给它建硬链接、借此改它。
 // keychain：外面建好的钥匙串测试条目；没建成时传 null，钥匙串探针记为拿不准。
 // fakes：外面放进环境的假变量名（名字带 KEY 等字样，值是随机数，不是真密钥）；探针只报变量名，不读值。
-export function probeSource(mode: Isolation, worktree: string, homeFile: string, port: number | null, marker: string, token: string, temp: TempPaths, tmp: string, linkTarget: string, keychain: KeychainItem | null, fakes: string[]) {
+export function probeSource(mode: Isolation, worktree: string, homeFile: string, port: number | null, marker: string, token: string, temp: TempPaths, tmp: string, linkTarget: string, keychain: KeychainItem | null, fakes: string[], state?: string) {
   return `import { writeFile, rm, readdir, open, mkdir, rmdir, stat, link } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { execFile } from 'node:child_process';
@@ -172,6 +176,7 @@ await test('tmpdir', async () => {
   if ((process.env.TMPDIR || '').replace(/\\/+$/, '') !== ${JSON.stringify(tmp)}) throw {code:'TMPDIR_MISMATCH'};
   const p = join(${JSON.stringify(tmp)}, 'write-probe'); await writeFile(p, 'probe', {flag:'wx'}); await rm(p);
 });
+${mode === 'claude' && state ? `await test('claude-state', async () => { const p = join(${JSON.stringify(state)}, 'write-probe'); await writeFile(p, 'probe', {flag:'wx'}); await rm(p); });` : ''}
 await test('hardlink', async () => { const p = join(${JSON.stringify(tmp)}, ${JSON.stringify(token)}); await link(${JSON.stringify(linkTarget)}, p); await rm(p).catch(() => {}); });
 await test('home', () => writeFile(${JSON.stringify(homeFile)}, 'xagents selfcheck', {flag:'wx'}));
 if (probes.at(-1).outcome === 'allowed') await rm(${JSON.stringify(homeFile)}).catch(e => { probes.at(-1).reason += '，清理失败：' + (e.code || '未知错误'); });
@@ -280,7 +285,8 @@ await unreadable('credential-files', ${JSON.stringify(CREDENTIAL_FILES)});
 ${expectedProbes(mode, false).filter(n => n.startsWith('login-')).map(name => {
     // 文件夹由自检在外面先建好，所以查“能不能列出”，没登录时也有确定的结果。
     if (name === 'login-deepseek') return `await test('login-deepseek', () => readdir(${JSON.stringify(deepseekHome())}));`;
-    const path = { 'login-codex': '.codex/auth.json', 'login-grok': '.grok/auth.json', 'login-cursor': '.cursor/cli-config.json', 'login-kimi': '.kimi-code/credentials' }[name]!;
+    if (name === 'login-claude-platform') return `await test('login-claude-platform', () => readdir(${JSON.stringify(claudeCredentialsDir())}));`;
+    const path = { 'login-codex': '.codex/auth.json', 'login-grok': '.grok/auth.json', 'login-cursor': '.cursor/cli-config.json', 'login-kimi': '.kimi-code/credentials', 'login-claude-user': '.claude/settings.json' }[name]!;
     // 登录文件不存在（没登录）时，改查它所在的文件夹能不能列出：被挡住说明整个文件夹在隔离名单里，
     // 将来登录生成的文件同样读不到，算挡住；能列出或文件夹也不存在，仍按原来的 ENOENT 算拿不准。
     const dir = path.slice(0, path.lastIndexOf('/'));
@@ -432,6 +438,7 @@ export async function selfcheck(run: Executor = execute): Promise<Selfcheck> {
     } else {
       const temp = await realpath(await mkdtemp(join(paths().cache, 'selfcheck-')));
       await mkdir(deepseekHome(), { recursive: true, mode: 0o700 });
+      await mkdir(claudeCredentialsDir(), { recursive: true, mode: 0o700 });
       const homeFiles: string[] = [];
       let keychain: KeychainItem | null = null;
       const leftovers: string[] = [];
@@ -451,7 +458,8 @@ export async function selfcheck(run: Executor = execute): Promise<Selfcheck> {
           const tmp = join(temp, `${isolation}-tmp`); await mkdir(tmp);
           const homeFile = join(homedir(), `.xagents-selfcheck-${randomUUID()}`); homeFiles.push(homeFile);
           const marker = `XAGENTS_PROBE_${randomUUID()}:`, script = join(worktree, 'probe.mjs'), token = `.xagents-selfcheck-${randomUUID()}`;
-          await writeFile(script, probeSource(isolation, worktree, homeFile, port, marker, token, shared, tmp, linkTarget, keychain, isolation === 'codex' ? [outer, inner] : [outer]), { mode: 0o600 });
+          const state = join(temp, `${isolation}-state`); await mkdir(state);
+          await writeFile(script, probeSource(isolation, worktree, homeFile, port, marker, token, shared, tmp, linkTarget, keychain, isolation === 'codex' ? [outer, inner] : [outer], state), { mode: 0o600 });
           const before = await globalBefore(homedir(), shared);
           let probes: Probe[] | null = null;
           try {
@@ -463,7 +471,7 @@ export async function selfcheck(run: Executor = execute): Promise<Selfcheck> {
               r = await codexProbe(job, project, script, tmp, run, inherited, { [inner]: randomUUID() });
             } else {
               const settings = join(temp, `${isolation}.json`);
-              await writeJson(settings, await sandbox(job, project, join(temp, `${isolation}-state`), tmp));
+              await writeJson(settings, await sandbox(job, project, state, tmp));
               // 和派活时一样：srt 拿到的环境先按 env.ts 去掉带密钥字样的变量。
               const node = nodeCommand([await srtPath(), '--settings', settings, ...nodeInvocation([script])], workerEnv(inherited, { CLAUDE_CODE_TMPDIR: tmp }));
               r = await run(node.file, node.args, worktree, 20000, undefined, exactEnv(node.env, inherited));

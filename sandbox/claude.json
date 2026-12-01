@@ -1,0 +1,1 @@
+{"filesystem":{"denyRead":["~/.ssh","~/.npmrc","~/.codex","~/.cursor/cli-config.json","~/.kimi-code","~/.aws","~/.claude","~/.claude.json","~/.config/gh","~/Library/Keychains","/Library/Keychains"],"allowWrite":["__WT__","__CLAUDE_STATE__","__TMP__"],"denyWrite":[]},"network":{"allowedDomains":["api.anthropic.com","__CLAUDE_ENDPOINT_HOST__"],"deniedDomains":[]}}

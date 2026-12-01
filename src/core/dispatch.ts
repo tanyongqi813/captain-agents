@@ -32,6 +32,7 @@ import { readDeepseekCatalog } from './deepseek-models.ts';
 import { reserveMoney, observeMoney } from './money-budget.ts';
 import { readDeepseekRuntimeSettings } from './settings.ts';
 import { deepseekCredentialVersion } from './deepseek-credentials.ts';
+import { claudeEnvironment } from './claude-credentials.ts';
 
 // team：小队派的队员（docs/design-team.md），记进任务记录，看板据此画进小队卡。
 // plan：从项目任务规划派发的追溯元数据（docs/tasks/TASK-006.md），由规划派发入口下发，写进任务记录。
@@ -130,6 +131,8 @@ export async function dispatch(file: string, options: RunOptions, start: typeof 
   }
   checkListed(await listedProviders(), chosen);
   for (const choice of chosen) checkChoice(workers, choice);
+  // Claude 凭据由平台保管；登记任务、开副本之前先证明能用，令牌不进任务记录。
+  if (chosen.some(choice => isolationOf(choice.who) === 'claude')) await claudeEnvironment();
   // 先报告程序未安装或主人已禁用，再检查登录；两者都在任务注册等副作用前。
   const credentialVersion = !process.env.XAGENTS_FAKE_WORKER && chosen.some(s => vendorOf(s.who) === 'deepseek') ? await deepseekCredentialVersion() : undefined;
   assertDeepseekAvailable(deepseek, chosen.some(choice => vendorOf(choice.who) === 'deepseek'));

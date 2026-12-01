@@ -35,6 +35,7 @@ import { processSince, assertTreeControl, killTree, treeSpawn, finalTreeCleanup 
 import { budgetTick, initialBudgetState, DEFAULT_BUDGET } from './budget.ts';
 import type { Budget, BudgetState } from './budget.ts';
 import { projectBudget, loadProject } from './project.ts';
+import { claudeEnvironment } from './claude-credentials.ts';
 
 // 停掉选手（或准备命令）带出来的所有进程。since 是起它的时间，只有 Windows 用得上（见 platform.ts）。
 export function killGroup(pid: number | undefined, signal: 'SIGTERM' | 'SIGKILL', since?: number, exitedAt?: number, bornBy?: number) {
@@ -219,6 +220,8 @@ export async function runWorker(id: string, options?: { now?: () => number }) {
           env.CURSOR_API_KEY = token; // 新版 Cursor CLI 公布的变量名。
           env.CURSOR_AUTH_TOKEN = token; // 兼容旧版 CLI。
         }
+        // Claude 凭据也必须在通用环境过滤之后再加，只进本次子进程，不进 job.json 和日志。
+        if (cmd.login === 'claude') Object.assign(env, await claudeEnvironment());
         if (stopping || fatalFailure) return;
         // srt 和测试替身用平台 Node；外部选手直接启动，不带 Electron 开关。
         const launch = cmd.file === nodeRunner().file ? nodeCommand(cmd.args, env) : { ...cmd, env };
@@ -271,6 +274,7 @@ export async function runWorker(id: string, options?: { now?: () => number }) {
         catch (e) { console.error(`收尾读取进度失败：${(e as Error).message}`); }
         const dir = jobDir(id);
         const parsed = progress.parser.result(await readOptional(join(dir, 'final.md')));
+        if (parsed.failed) addFailure('Claude Code 报告执行失败。');
         try { const diagnostic = await recordDeepseekModelError(job); if (diagnostic) addFailure(diagnostic); }
         catch { addFailure('模型错误诊断未能保存，请检查任务日志。'); }
         if (job.deepseekConnection?.money?.enabled) {

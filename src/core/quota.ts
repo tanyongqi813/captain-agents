@@ -94,10 +94,14 @@ export function grokEnvironment() {
   for (const source of ['CLAUDE', 'CURSOR']) for (const feature of ['AGENTS', 'HOOKS', 'MCPS', 'RULES', 'SKILLS']) env[`GROK_${source}_${feature}_ENABLED`] = 'false';
   return env;
 }
-const names: Record<Provider, string> = { codex: 'Codex', grok: 'Grok', cursor: 'Cursor', kimi: 'Kimi Code' };
-const labels: Record<Provider, string[]> = { codex: ['周额度'], grok: ['本期额度'], cursor: ['自家模型池', '其他模型池'], kimi: ['额度'] };
+const names: Record<Provider, string> = { codex: 'Codex', grok: 'Grok', cursor: 'Cursor', kimi: 'Kimi Code', claude: 'Claude Code' };
+const labels: Record<Provider, string[]> = { codex: ['周额度'], grok: ['本期额度'], cursor: ['自家模型池', '其他模型池'], kimi: ['额度'], claude: ['额度'] };
 function unavailable(icon: Provider, error: string): QuotaEntry {
   return { name: names[icon], icon, plan: null, at: null, error,
+    bars: labels[icon].map(label => ({ label, used: null, reset: null })) };
+}
+function neutral(icon: Provider, note: string): QuotaEntry {
+  return { name: names[icon], icon, plan: note, at: null,
     bars: labels[icon].map(label => ({ label, used: null, reset: null })) };
 }
 // 这次没查到时，保留这家上一次的数据和时间（带上这次的原因）；上次也没有数据才算查不到。
@@ -201,6 +205,7 @@ export async function queryQuota(options: QuotaOptions = {}): Promise<QuotaSnaps
   const listed = await listedProviders(options);
   const providers = await Promise.all(listed.filter(p => p.reason === null && !(p.icon === 'codex' && endpoint.custom)).map(async ({ icon }) => {
     try {
+      if (icon === 'claude') return neutral(icon, '暂无可查询额度');
       if (icon === 'kimi') return await queryKimiQuota({ execute, at, now: options.now });
       if (icon === 'codex') {
         const directory = options.sessionsDir ?? process.env.XAGENTS_CODEX_SESSIONS;
@@ -213,6 +218,7 @@ export async function queryQuota(options: QuotaOptions = {}): Promise<QuotaSnaps
         return parseGrokQuota(await execute({ file: 'grok', args: ['agent', '--no-leader', 'stdio'], cwd: paths().cache,
           env: grokEnvironment(), input, timeoutMs: 20_000, complete: output => Boolean(billingReply(output)) }), at);
       }
+      if (icon !== 'cursor') return unavailable(icon, '这一路暂时查不到用量');
       const root = await mkdtemp(join(paths().cache, 'cursor-usage-')), cwd = join(root, 'work'), state = cursorState(join(root, 'state'));
       try {
         await mkdir(cwd);
@@ -268,9 +274,11 @@ export async function ensureQuota(options: QuotaOptions = {}) {
   const endpoint = options.endpoint ?? await codexEndpoint();
   const cached = await readQuotaCache(endpoint), now = options.now ?? new Date();
   const listed = await listedProviders(options);
-  const icons = listed.filter(p => p.reason === null && !(p.icon === 'codex' && endpoint.custom)).map(p => p.icon);
-  if (cached) cached.providers = cached.providers.filter(p => icons.includes(p.icon));
-  if (cached && icons.includes('kimi')) {
+  // Claude 目前没有可查询的用量，不能因为旧缓存没有它就重查并覆盖其他家的有效停派证据。
+  const visibleIcons = listed.filter(p => p.reason === null && !(p.icon === 'codex' && endpoint.custom)).map(p => p.icon);
+  const requiredIcons = visibleIcons.filter(icon => icon !== 'claude');
+  if (cached) cached.providers = cached.providers.filter(p => visibleIcons.includes(p.icon));
+  if (cached && requiredIcons.includes('kimi')) {
     try {
       const source = await queryKimiSource(options.execute ?? executeQuery);
       if (cached.providers.find(p => p.icon === 'kimi')?.source !== source) {
@@ -292,13 +300,13 @@ export async function ensureQuota(options: QuotaOptions = {}) {
     }
   }
   const age = cached ? now.getTime() - Date.parse(cached.queriedAt) : Infinity;
-  return cached && age >= 0 && age <= 600_000 && icons.every(icon => cached.providers.some(p => p.icon === icon)) ? cached : queryQuota({ ...options, endpoint });
+  return cached && age >= 0 && age <= 600_000 && requiredIcons.every(icon => cached.providers.some(p => p.icon === icon)) ? cached : queryQuota({ ...options, endpoint });
 }
 // DeepSeek 借 Codex 跑但按用量扣自己的余额，不占 Codex 的周额度；简单版不查余额（钱用完时 DeepSeek 自己会报错）。
 export function quotaPool(who: Who) {
   if (vendorOf(who) === 'deepseek') return { name: 'DeepSeek', label: '余额' };
   const provider = isolationOf(who);
-  const label = provider === 'codex' ? '周额度' : provider === 'grok' ? '本期额度' : provider === 'kimi' ? '额度' : spec(who).pool === 'auto' ? '自家模型池' : '其他模型池';
+  const label = provider === 'codex' ? '周额度' : provider === 'grok' ? '本期额度' : provider === 'kimi' || provider === 'claude' ? '额度' : spec(who).pool === 'auto' ? '自家模型池' : '其他模型池';
   return { name: names[provider], label };
 }
 export function quotaBar(snapshot: QuotaSnapshot | null | undefined, who: Who) {
@@ -350,7 +358,7 @@ function quotaFailureReason(error: string): string {
   return '本次未能获取额度，请稍后重试；若持续失败，请检查连接和登录状态。';
 }
 export function boardQuota(snapshot: QuotaSnapshot | null) {
-  return (snapshot?.providers ?? (['codex', 'grok', 'cursor', 'kimi'] as const).map(icon => unavailable(icon, '尚未查询')))
+  return (snapshot?.providers ?? (['codex', 'grok', 'cursor', 'kimi', 'claude'] as const).map(icon => unavailable(icon, '尚未查询')))
     .map(({ name, icon, plan, bars, at, error, extraUsage }) => ({ name, icon, plan, at, ...(snapshot && error ? { failed: true as const, failureReason: quotaFailureReason(error) } : {}),
       ...(extraUsage ? { extraUsage } : {}),
       bars: bars.map(({ label, used, approx, reset }) => ({ label, used, ...(approx ? { approx } : {}), reset })) }));

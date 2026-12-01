@@ -319,7 +319,11 @@ export async function keepModels(channelValue: unknown, modelValues: unknown, dr
       if (chosen.includes(who)) dropped.delete(who); else dropped.add(who);
     }
     for (const who of chosen) dropped.delete(who);
-    if (![...whos, ...chosen].some(who => !dropped.has(who))) throw new Error('至少保留一位选手，请先保留另一位。');
+    const closedClaude = whos.filter(who => spec(who).isolation === 'claude' && !current.workers[who]?.enabled);
+    if (![...whos, ...chosen].some(who => !dropped.has(who) && (spec(who).isolation !== 'claude' || current.workers[who]?.enabled))) {
+      loadRoster(current.models.extra, current.models.dropped);
+      throw new Error('至少保留一位选手，请先保留另一位。');
+    }
     const next: ModelsConfig = { extra, dropped: [...dropped], seen: { ...current.models.seen,
       [channel]: channel === 'deepseek' || channel === 'kimi' ? whos.filter(w => vendorOf(w) === channel).map(w => spec(w).model) : latest.map(m => m.model) } };
     await writeJson(join(paths().home, 'config.json'), { ...config, models: next });

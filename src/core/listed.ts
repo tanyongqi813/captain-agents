@@ -2,7 +2,7 @@
 import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
-import { codexPath, kimiPath } from './workers.ts';
+import { claudePath, codexPath, kimiPath } from './workers.ts';
 import { platformIsolations } from './selfcheck.ts';
 import { channelNames, isolationOf, isolations } from './roster.ts';
 import type { Isolation, Who } from './roster.ts';
@@ -17,7 +17,10 @@ async function found(icon: Isolation): Promise<boolean> {
   if (icon === 'kimi') {
     try { return (await stat(kimiPath())).isFile(); } catch { return false; }
   }
-  // 派活时这两家是按名字在搜索路径上找的；这里照同一条路径逐个文件夹看，不另起进程（看板数据每次刷新都要问一遍）。
+  if (icon === 'claude') {
+    try { return (await stat(claudePath())).isFile(); } catch { return false; }
+  }
+  // 派活时 Grok 和 Cursor 按名字在搜索路径上找；这里照同一条路径逐个文件夹看，不另起进程。
   const name = icon === 'grok' ? 'grok' : 'cursor-agent';
   for (const dir of (process.env.PATH ?? '').split(delimiter)) {
     if (!dir) continue;

@@ -9,7 +9,7 @@ import { StreamParser, LogTail } from './activity.ts';
 import type { Job, Command } from './job.ts';
 import type { Who } from './roster.ts';
 import type { Project } from './project.ts';
-import { checkCursorState, codexPermissions, cursorState, cursorStateDir, deepseekHome, jobTmpDir, kimiStateDir } from './sandbox.ts';
+import { checkCursorState, claudeStateDir, codexPermissions, cursorState, cursorStateDir, deepseekHome, jobTmpDir, kimiStateDir } from './sandbox.ts';
 import { execute } from './verify.ts';
 import type { Executor } from './verify.ts';
 import { grokEnvironment } from './quota.ts';
@@ -133,6 +133,7 @@ export const codexPath = () => process.env.XAGENTS_CODEX || (isWindows
   ? windowsCodexPath(process.env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local'))
   : '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex');
 export const kimiPath = () => process.env.XAGENTS_KIMI || join(homedir(), '.kimi-code/bin/kimi');
+export const claudePath = () => process.env.XAGENTS_CLAUDE || join(homedir(), '.local/bin/claude');
 async function prepareKimiState(job: Pick<Job, 'id'>) {
   const state = kimiStateDir(job), source = join(homedir(), '.kimi-code');
   await mkdir(state, { recursive: true, mode: 0o700 });
@@ -201,7 +202,18 @@ export async function command(job: Job, text: string, project: Isolated, runtime
       // macOS 沙箱禁止 FSEvents 套接字；改用轮询，技能目录也只看任务副本，不扫主人全局目录。
       env.CHOKIDAR_USEPOLLING = '1';
       args.push(kimiPath(), '--skills-dir', join(state, 'skills'), '--prompt', text, '--output-format', 'stream-json', '--model', job.model);
-    } else {
+    } else if (isolationOf(job.who) === 'claude') {
+      const state = claudeStateDir(job);
+      await mkdir(state, { recursive: true, mode: 0o700 });
+      env.CLAUDE_CONFIG_DIR = state;
+      env.TMPDIR = tmp;
+      env.CLAUDE_CODE_TMPDIR = tmp;
+      env.CLAUDE_CODE_SUBPROCESS_ENV_SCRUB = '1';
+      env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
+      const tools = job.mode === 'read-only' ? 'Bash Read' : 'Bash Edit Write Read';
+      args.push(claudePath(), '-p', text, '--output-format', 'json', '--model', job.model, '--effort', job.effort,
+        '--permission-mode', 'acceptEdits', '--allowedTools', tools, '--permission-prompts', 'none');
+    } else if (isolationOf(job.who) === 'cursor') {
       // 替身不是 cursor-agent，不受它的路径长度限制（测试的临时登记处路径很长）。
       const state = cursorState(process.env.XAGENTS_FAKE_WORKER ? cursorStateDir(job) : checkCursorState(cursorStateDir(job)));
       await mkdir(state.config, { recursive: true }); await mkdir(state.data, { recursive: true });
@@ -209,14 +221,17 @@ export async function command(job: Job, text: string, project: Isolated, runtime
       // 登录由看管进程启动前现取（见 cursorToken），Cursor 只在内存里记，不碰钥匙串。
       env.AGENT_CLI_CREDENTIAL_STORE = 'memory';
       args.push('cursor-agent', '-p', '--output-format', 'stream-json', '--model', job.model, '--force', '--trust', ...(job.mode === 'read-only' ? ['--mode', 'ask'] : []), '--workspace', job.worktree, text);
-    }
+    } else throw new Error('这位选手还没有启动方式。');
   }
   if (process.env.XAGENTS_FAKE_WORKER) {
     await access(resolve(process.env.XAGENTS_FAKE_WORKER));
     file = nodeRunner().file;
     args = [resolve(process.env.XAGENTS_FAKE_WORKER), ...args];
   }
-  return { file, args, env, ...(unset.length ? { unset } : {}), ...(pass.length ? { pass } : {}), ...(isolationOf(job.who) === 'cursor' ? { login: 'cursor' as const } : {}), stdin: isolationOf(job.who) === 'codex' ? 'prompt' : 'ignore', output: 'run.log' };
+  const isolation = isolationOf(job.who);
+  return { file, args, env, ...(unset.length ? { unset } : {}), ...(pass.length ? { pass } : {}),
+    ...(isolation === 'cursor' ? { login: 'cursor' as const } : isolation === 'claude' ? { login: 'claude' as const } : {}),
+    stdin: isolation === 'codex' ? 'prompt' : 'ignore', output: 'run.log' };
 }
 // Grok 的登录每 6 小时换一次新令牌、旧令牌作废；写回 ~/.grok/auth.json 要在 ~/.grok 里新建临时文件，选手隔离里做不到。
 // 所以派 Grok 活前先在隔离外刷新：剩不到 5 小时就换新，选手干活期间用不着自己刷新（跑着的选手会直接用磁盘上的新令牌）。
@@ -249,12 +264,12 @@ export async function result(job: Job) {
 export const SESSION_RE = /^(?:[0-9a-f][0-9a-f-]{7,63}|session_[0-9a-f-]{36})$/i;
 export const RESUME_PROMPT_RE = /^prompt-r([2-9]|[1-9][0-9])\.md$/;
 export function resumeCommand(job: Pick<Job, 'id' | 'who' | 'command' | 'session' | 'resume'>): Command {
+  const isolation = isolationOf(job.who);
   const cmd = job.command;
   if (!cmd) throw new Error('没有保存第 1 轮的选手命令，没法续接。');
   if (!job.session || !SESSION_RE.test(job.session)) throw new Error('没有取到这位选手的会话号，没法续接。');
   if (!job.resume || !RESUME_PROMPT_RE.test(job.resume.prompt)) throw new Error('续接的提示词文件名不对。');
   const args = [...cmd.args], prompt = join(jobDir(job.id), job.resume.prompt);
-  const isolation = isolationOf(job.who);
   if (isolation === 'codex') {
     const exec = args.indexOf('exec');
     if (exec < 0 || args.at(-1) !== '-' || args[exec + 1] === 'resume') throw new Error('第 1 轮的 Codex 命令不是预期的样子，没法续接。');

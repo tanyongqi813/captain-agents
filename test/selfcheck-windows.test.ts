@@ -16,7 +16,7 @@ const passing = (): IsolationResult[] => [{ isolation: 'codex', probes: windowsE
 
 test('Windows 上只开放 Codex 这一路的隔离；别的选手派活时直接拒绝，写明原因', () => {
   assert.deepEqual(platformIsolations(true), ['codex']);
-  assert.deepEqual(platformIsolations(false).sort(), ['codex', 'cursor', 'grok', 'kimi']);
+  assert.deepEqual(platformIsolations(false).sort(), ['claude', 'codex', 'cursor', 'grok', 'kimi']);
   assert.equal(platformRefusal('codex', true), null);
   for (const isolation of ['grok', 'cursor'] as const) {
     assert.match(platformRefusal(isolation, true)!, /还没有在 Windows 上实测过，Windows 上暂时不能派/);

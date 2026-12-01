@@ -34,13 +34,14 @@ const custom = 'model_provider = "test"\n[model_providers.test]\nbase_url = "htt
 test('按参数测两种系统：程序缺失、平台未开放，一家一个原因；DeepSeek 跟 Codex', async () => {
   for (const windows of [false, true]) {
     const listed = await listedProviders({ windows, found: allFound });
-    assert.deepEqual(listed.filter(p => p.reason === null).map(p => p.icon), windows ? ['codex'] : ['codex', 'grok', 'cursor', 'kimi']);
+    assert.deepEqual(listed.filter(p => p.reason === null).map(p => p.icon), windows ? ['codex'] : ['codex', 'grok', 'cursor', 'kimi', 'claude']);
     assert.equal(listedWho(listed, 'deepseek'), true);
     if (windows) {
       assert.deepEqual(unlistedProviders(listed), [
         { name: 'Grok', reason: 'Grok 在 Windows 版上暂时不能派' },
         { name: 'Cursor', reason: 'Cursor 在 Windows 版上暂时不能派' },
         { name: 'Kimi Code', reason: 'Kimi Code 在 Windows 版上暂时不能派' },
+        { name: 'Claude Code', reason: 'Claude Code 在 Windows 版上暂时不能派' },
       ]);
       assert.throws(() => checkListed(listed, [{ who: 'cursor-opus' }]), /^Error: Cursor 在 Windows 版上暂时不能派$/);
     }
@@ -48,7 +49,7 @@ test('按参数测两种系统：程序缺失、平台未开放，一家一个�
     assert.equal(listedWho(missing, 'codex'), false);
     assert.equal(listedWho(missing, 'deepseek-flash'), false);
     assert.throws(() => checkListed(missing, [{ who: 'deepseek' }]), /^Error: 这台电脑上没找到 Codex$/);
-    assert.equal(unlistedProviders(missing).length, 4);
+    assert.equal(unlistedProviders(missing).length, 5);
   }
 });
 
@@ -56,7 +57,7 @@ test('真实查找用 Codex 派活路径；替身下三家都算找到，平台�
   const c = await local(t);
   for (const windows of [false, true]) {
     const listed = await listedProviders({ windows });
-    assert.equal(listed.filter(p => p.reason === null).length, windows ? 1 : 4);
+    assert.equal(listed.filter(p => p.reason === null).length, windows ? 1 : 5);
   }
   const old = process.env.XAGENTS_CODEX;
   t.after(() => { if (old === undefined) delete process.env.XAGENTS_CODEX; else process.env.XAGENTS_CODEX = old; });
@@ -90,7 +91,7 @@ test('看板只列找到且平台开放的选手和额度；设置原样保留�
     const view = await buildView({ windows, found: async icon => icon !== 'cursor' });
     assert.deepEqual(view.roster.map(p => p.who), whos.filter(w => windows ? isolationOf(w) === 'codex' : isolationOf(w) !== 'cursor'));
     assert.deepEqual(view.quota.map(p => p.icon), windows ? ['codex'] : ['codex', 'grok']);
-    assert.equal(view.unlisted.length, windows ? 3 : 1);
+    assert.equal(view.unlisted.length, windows ? 4 : 1);
     assert.deepEqual(view.settings.workers.grok, stored.workers.grok);
   }
   assert.equal((await buildView({ windows: false, found: allFound })).roster.length, whos.length);
@@ -126,7 +127,7 @@ test('workers 和手册只列本机选手，未列出原因在末尾；无额度
   const guide = await guideAppendix({ windows: true, found: allFound });
   assert.match(guide, /Codex：接的是自定义接口，不查额度/);
   assert.doesNotMatch(guide, /（grok）|（cursor-opus）|- Grok：|- Cursor/);
-  assert.equal(guide.trim().split('\n').at(-1), 'Grok 在 Windows 版上暂时不能派；Cursor 在 Windows 版上暂时不能派；Kimi Code 在 Windows 版上暂时不能派');
+  assert.equal(guide.trim().split('\n').at(-1), 'Grok 在 Windows 版上暂时不能派；Cursor 在 Windows 版上暂时不能派；Kimi Code 在 Windows 版上暂时不能派；Claude Code 在 Windows 版上暂时不能派');
 });
 
 test('自定义接口不碰会话记录，丢弃旧数字和触顶标记；缓存、看板、停派检查都不带 Codex', async t => {
@@ -148,7 +149,7 @@ test('自定义接口不碰会话记录，丢弃旧数字和触顶标记；缓�
     execute: async () => { throw new Error('离线测试'); },
   });
   assert.equal(sessionReads, 0);
-  assert.deepEqual(snapshot.providers.map(p => p.icon), ['grok', 'cursor', 'kimi']);
+  assert.deepEqual(snapshot.providers.map(p => p.icon), ['grok', 'cursor', 'kimi', 'claude']);
   assert.equal(snapshot.providers[0].bars[0].used, 12, '其他厂家仍保留上次数据');
   assert.deepEqual(JSON.parse(await readFile(cache, 'utf8')), snapshot);
   assert.doesNotMatch(await readFile(cache, 'utf8'), /codex|Codex|99|week/);

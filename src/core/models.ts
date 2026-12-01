@@ -38,14 +38,17 @@ export function parseTextModels(raw: string, provider: 'grok' | 'cursor'): Model
   return [...models.values()];
 }
 export async function queryModels(execute: QueryExecutor = executeQuery): Promise<ModelResult[]> {
-  return Promise.all(isolations.filter(provider => provider !== 'kimi').map(async provider => {
+  return Promise.all(isolations.filter(provider => provider !== 'kimi' && provider !== 'claude').map(async provider => {
     // “当前”= 派活工作台按选手、强度、快速版会实际启动的每一个模型名，全部来自选手清单。
     // DeepSeek 的模型不在 Codex 自带的列表里，这里不核对（简单版）；它的模型名以 roster.ts 里写明的核对结果为准。
     const current = launchModels().filter(m => isolationOf(m.who) === provider && vendorOf(m.who) === provider).map(m => ({ ...m, present: null as boolean | null }));
     try {
-      const raw = await execute(provider === 'codex' ? { file: codexPath(), args: ['debug', 'models'], timeoutMs: 20_000 }
+      const query = provider === 'codex' ? { file: codexPath(), args: ['debug', 'models'], timeoutMs: 20_000 }
         : provider === 'grok' ? { file: 'grok', args: ['models'], env: grokEnvironment(), timeoutMs: 20_000 }
-          : { file: 'cursor-agent', args: ['--list-models'], timeoutMs: 20_000 });
+          : provider === 'cursor' ? { file: 'cursor-agent', args: ['--list-models'], timeoutMs: 20_000 }
+            : undefined;
+      if (!query) throw new Error('这个通道不查模型目录');
+      const raw = await execute(query);
       const models = provider === 'codex' ? parseCodexModels(raw) : parseTextModels(raw, provider);
       return { provider, models, current: current.map(item => ({ ...item, present: isManualModel(item.who) ? null : models.some(m => m.slug === item.model) })) };
     } catch (e) { return { provider, models: [], current, error: e instanceof Error ? e.message : String(e) }; }
@@ -66,7 +69,7 @@ export function normalizeModels(channel: Provider, models: Model[]): DiscoveredM
     } else if (channel === 'grok') {
       if (!item.slug.startsWith('grok-') || /-(?:build-fast|fast)$/.test(item.slug)) continue;
       out.set(item.slug, { model: item.slug, shown: item.name, efforts: [...effortOrder], fast: models.some(m => m.slug === `${item.slug}-build-fast`) });
-    } else {
+    } else if (channel === 'cursor') {
       const match = /^((?:claude|gpt|grok)-.+?)-(medium|high|xhigh|low|max|none|extra-high)(-fast)?$/.exec(item.slug);
       if (!match) continue;
       const [, model, effort, fast] = match;
@@ -79,7 +82,7 @@ export function normalizeModels(channel: Provider, models: Model[]): DiscoveredM
       entry.efforts = effortOrder.filter(e => e === effort || entry.efforts.includes(e));
       entry.fast ||= !!fast;
       out.set(model, entry);
-    }
+    } else if (channel === 'kimi' || channel === 'claude') continue;
   }
   return [...out.values()].filter(m => m.efforts.length);
 }
@@ -103,7 +106,7 @@ export async function refreshModelsWithBaseline(execute: QueryExecutor = execute
 }
 export function viewModels(config: ModelsConfig, cache: ModelsCache | null): ViewModels {
   return { at: cache?.at ?? null, channels: vendors.map(channel => {
-    const latest = channel === 'deepseek' || channel === 'kimi' ? undefined : cache?.channels[channel];
+    const latest = channel === 'deepseek' || channel === 'kimi' || channel === 'claude' ? undefined : cache?.channels[channel];
     const known = whos.filter(who => vendorOf(who) === channel);
     const merged = new Map<string, DiscoveredModel>();
     for (const who of known) {
@@ -112,7 +115,7 @@ export function viewModels(config: ModelsConfig, cache: ModelsCache | null): Vie
     }
     // 名单以后出现同名项也不改变主人填写的强度。
     for (const m of latest?.models ?? []) if (!known.some(w => spec(w).model === m.model && config.extra[w]?.manual === true)) merged.set(m.model, m);
-    return { channel, name: channelNames[channel], icon: channel, discoverable: channel !== 'deepseek' && channel !== 'kimi', at: latest?.at ?? null, error: latest?.error ?? null,
+    return { channel, name: channelNames[channel], icon: channel, discoverable: channel !== 'deepseek' && channel !== 'kimi' && channel !== 'claude', at: latest?.at ?? null, error: latest?.error ?? null,
       models: [...merged.values()].map(m => {
         const registered = known.find(w => spec(w).model === m.model);
         const who = registered ?? specFor(channel, m).who;

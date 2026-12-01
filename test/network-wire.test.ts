@@ -41,16 +41,20 @@ test('关网的 Codex 权限表和 srt 设置与改动前快照逐字相同；�
   // Kimi 接入新增了自己的凭据目录；旧快照继续核对其余权限字节不变。
   const normalize = (v: unknown) => JSON.stringify(v).replaceAll(c.home, '<registry>').replaceAll(homedir(), '<home>')
     .replaceAll(',\\\"<home>/.kimi-code\\\"=\\\"deny\\\"', '')
+    .replaceAll(',\\\"<registry>/claude\\\"=\\\"deny\\\"', '')
+    .replaceAll(',"<registry>/claude"', '')
     .replaceAll('"~/.kimi-code",', '');
   for (const who of ['codex', 'grok', 'cursor-sonnet'] as const) for (const mode of ['read-only', 'workspace-write'] as const) {
     const j = { ...job(who), mode };
     if (who === 'codex') {
       const off = codexPermissions(j, project, '/task/tmp');
+      assert.equal(off.split(JSON.stringify(join(c.home, 'claude'))).length - 1, 1, 'Codex 权限快照只多一条平台 Claude 凭据目录禁读');
       assert.equal(normalize(off), baseline[`${who}/${mode}`]);
       assert.equal(codexPermissions(j, project, '/task/tmp', false), off);
       assert.equal(codexPermissions(j, project, '/task/tmp', true), off.slice(0, -1) + ',network={enabled=true}}');
     } else {
       const off = await sandbox(j, project, '/state', '/task/tmp');
+      assert.equal(off.filesystem.denyRead.filter(path => path === join(c.home, 'claude')).length, 1, 'srt 快照只多一条平台 Claude 凭据目录禁读');
       assert.equal(normalize(off), baseline[`${who}/${mode}`]);
       assert.equal(JSON.stringify(await sandbox(j, project, '/state', '/task/tmp', false)), JSON.stringify(off));
       const { network: _network, ...files } = off;

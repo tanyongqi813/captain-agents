@@ -7,7 +7,7 @@ export const effortNames: Record<Effort, string> = { medium: '中档', high: '�
 const order: Effort[] = ['medium', 'high', 'xhigh'];
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object'
   && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
-const defaults = (who: Who): WorkerPolicy => ({ enabled: true, efforts: allowedEfforts(who), fast: supportsFast(who) });
+const defaults = (who: Who): WorkerPolicy => ({ enabled: spec(who).isolation !== 'claude', efforts: allowedEfforts(who), fast: supportsFast(who) });
 
 function workerPolicy(who: Who, value: unknown): WorkerPolicy {
   const name = spec(who).name;

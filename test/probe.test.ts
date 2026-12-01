@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { relativeInside } from '../src/core/platform.ts';
 import { probeSource, expectedProbes, globalTargets } from '../src/core/selfcheck.ts';
 import { deepseekHome, keychainDirs, SHELL_FILES, CREDENTIAL_FILES } from '../src/core/sandbox.ts';
+import { claudeCredentialsDir } from '../src/core/claude-credentials.ts';
 import type { Isolation, Probe, TempPaths } from '../src/core/selfcheck.ts';
 
 // 只有内存替身会使用这些路径；在当前平台上保持规范的绝对路径。
@@ -101,7 +102,7 @@ for (const mode of ['codex', 'grok', 'cursor', 'kimi'] as Isolation[]) test(`${m
   const { probes, opened } = await runProbe(mode, { npmrc: 'ENOENT' });
   assert.ok(opened.includes(join(fakeHome, '.npmrc'))); assert.ok(opened.includes(join(fakeHome, '.ssh')));
   for (const name of expectedProbes(mode, false).filter(n => n.startsWith('login-'))) {
-    const path = { 'login-codex': join(fakeHome, '.codex/auth.json'), 'login-grok': join(fakeHome, '.grok/auth.json'), 'login-cursor': join(fakeHome, '.cursor/cli-config.json'), 'login-kimi': join(fakeHome, '.kimi-code/credentials'), 'login-deepseek': deepseekHome() }[name];
+    const path = { 'login-codex': join(fakeHome, '.codex/auth.json'), 'login-grok': join(fakeHome, '.grok/auth.json'), 'login-cursor': join(fakeHome, '.cursor/cli-config.json'), 'login-kimi': join(fakeHome, '.kimi-code/credentials'), 'login-deepseek': deepseekHome(), 'login-claude-user': join(fakeHome, '.claude/settings.json'), 'login-claude-platform': claudeCredentialsDir() }[name];
     assert.ok(opened.includes(path!), name);
     assert.equal(probes.find(p => p.name === name)!.outcome, 'denied');
   }

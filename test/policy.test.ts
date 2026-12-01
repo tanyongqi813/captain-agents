@@ -28,7 +28,7 @@ async function registry(t: TestContext) {
 test('effectiveWorkers：空和坏数据、缺选手回退；各选手结果合法且互不共用数组', () => {
   const defaults = effectiveWorkers(undefined);
   assert.deepEqual(Object.keys(defaults), whos);
-  for (const who of whos) assert.deepEqual(defaults[who], { enabled: true, efforts: allowedEfforts(who), fast: supportsFast(who) });
+  for (const who of whos) assert.deepEqual(defaults[who], { enabled: spec(who).isolation !== 'claude', efforts: allowedEfforts(who), fast: supportsFast(who) });
   for (const bad of [undefined, null, false, 42, 'bad', [], {}, { unknown: normal() }]) assert.deepEqual(effectiveWorkers(bad), defaults);
   const stored = { grok: { enabled: false, efforts: ['xhigh', 'medium', 'medium'], fast: true } };
   const before = structuredClone(stored), partial = effectiveWorkers(stored);

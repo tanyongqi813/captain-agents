@@ -147,7 +147,7 @@ test('保留拒绝未知通道、错误/稀疏/重复模型列表、跨家模型
   const before = await readFile(join(c.home, 'config.json'), 'utf8');
   await assert.rejects(keepModels('deepseek', []), /至少保留一位/);
   assert.equal(await readFile(join(c.home, 'config.json'), 'utf8'), before);
-  assert.deepEqual(keptWhos, ['deepseek-flash']);
+  assert.deepEqual(keptWhos, ['claude-opus', 'claude-sonnet', 'deepseek-flash']);
 });
 
 test('坏模型配置逐项回退、不写盘、不允许注入隔离/快速版/最高强度；普通设置不能改模型', async t => {

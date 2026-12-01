@@ -29,12 +29,13 @@ test('推理强度只开中档、高档、超高档，不许 max 和 low；DeepS
   for (const effort of ['medium', 'xhigh', 'max', 'low']) assert.throws(() => selection(`kimi:${effort}`), /推理强度只允许：high（高档）/);
   assert.equal(selection('deepseek:high').model, 'deepseek-v4-pro'); assert.equal(selection('deepseek-flash:high').model, 'deepseek-flash');
   for (const spec of ['codex', 'unknown:high', '__proto__:high', 'codex:high:fast:x', 'grok:high:slow', 'grok:high:', 'grok:high:FAST']) assert.throws(() => selection(spec));
-  assert.throws(() => selection('unknown:high'), /codex、codex-luna、grok、cursor-grok、cursor-opus、cursor-sonnet、kimi、deepseek、deepseek-flash/);
+  assert.throws(() => selection('unknown:high'), /codex、codex-luna、grok、cursor-grok、cursor-opus、cursor-sonnet、kimi、claude-opus、claude-sonnet、deepseek、deepseek-flash/);
 });
 test('各选手 × 强度 × 快速版：模型名正确，任务里记下 fast', () => {
   const expected: Record<string, [string, string]> = {
     codex: ['gpt-6-astra', ''], grok: ['grok-4.7', 'grok-4.7-build-fast'],
     'cursor-grok': ['grok-4.7-<e>', 'grok-4.7-<e>-fast'], 'cursor-opus': ['claude-opus-5-5-<e>', 'claude-opus-5-5-<e>-fast'], 'cursor-sonnet': ['claude-sonnet-5-5-<e>', ''],
+    'claude-opus': ['claude-opus-5-5', ''], 'claude-sonnet': ['claude-sonnet-5-5', ''],
   };
   for (const [who, [plain, fast]] of Object.entries(expected)) for (const effort of ['medium', 'high', 'xhigh']) {
     assert.deepEqual(selection(`${who}:${effort}`), { who, effort, model: plain.replace('<e>', effort) });
@@ -49,13 +50,13 @@ test('各选手 × 强度 × 快速版：模型名正确，任务里记下 fast'
   assert.throws(() => selection('grok:high:slow'), /第三段只能写 fast/);
 });
 test('选手清单是唯一出处：展示表、隔离、额度池都从它派生，Cursor 只用三家模型，强度过底线', () => {
-  assert.deepEqual(whos, ['codex', 'codex-luna', 'grok', 'cursor-grok', 'cursor-opus', 'cursor-sonnet', 'kimi', 'deepseek', 'deepseek-flash']);
+  assert.deepEqual(whos, ['codex', 'codex-luna', 'grok', 'cursor-grok', 'cursor-opus', 'cursor-sonnet', 'kimi', 'claude-opus', 'claude-sonnet', 'deepseek', 'deepseek-flash']);
   assert.deepEqual(workerDisplay.deepseek, { name: 'DeepSeek', model: 'DeepSeek V4 Pro', icon: 'deepseek' });
-  assert.deepEqual(whos.map(vendorOf), ['codex', 'codex', 'grok', 'cursor', 'cursor', 'cursor', 'kimi', 'deepseek', 'deepseek']);
+  assert.deepEqual(whos.map(vendorOf), ['codex', 'codex', 'grok', 'cursor', 'cursor', 'cursor', 'kimi', 'claude', 'claude', 'deepseek', 'deepseek']);
   assert.deepEqual(workerDisplay['codex-luna'], { name: 'Codex · Luna', model: 'GPT-6 Luna', icon: 'codex' });
   assert.deepEqual(workerDisplay['cursor-sonnet'], { name: 'Cursor · Sonnet', model: 'Claude Sonnet 5.5', icon: 'cursor', badge: 'claude' });
   assert.deepEqual(workerDisplay.grok, { name: 'Grok', model: 'Grok 4.7', icon: 'grok' });
-  assert.deepEqual(whos.map(isolationOf), ['codex', 'codex', 'grok', 'cursor', 'cursor', 'cursor', 'kimi', 'codex', 'codex']);
+  assert.deepEqual(whos.map(isolationOf), ['codex', 'codex', 'grok', 'cursor', 'cursor', 'cursor', 'kimi', 'claude', 'claude', 'codex', 'codex']);
   for (const who of whos) {
     assert.deepEqual(allowedEfforts(who), who.startsWith('deepseek') || who === 'kimi' ? ['high'] : ['medium', 'high', 'xhigh']);
     for (const m of launchModels().filter(x => x.who === who)) if (isolationOf(who) === 'cursor') assert.match(m.model, /^(claude|gpt|grok)-/);
@@ -87,8 +88,8 @@ test('cursor-sonnet 沿用 Cursor 的隔离模板，不新开模板', async t =>
   // 整个 ~/.grok 都禁读：没登录 Grok 时自检能凭“文件夹也读不到”确认挡住（2026-10-08）。
   assert.ok(file.filesystem.denyRead.includes('~/.grok') && file.filesystem.denyRead.includes('~/.ssh') && file.filesystem.denyRead.includes('~/.npmrc'));
   assert.ok(!file.filesystem.denyRead.includes('~/.cursor/cli-config.json'));
-  // Cursor、Grok、Kimi 各有一份模板；sandbox/windows 放的是 Windows 上装隔离用的脚本。
-  assert.deepEqual((await readdir(join(root, 'sandbox'))).sort(), ['cursor.json', 'grok.json', 'kimi.json', 'windows']);
+  // Cursor、Grok、Kimi、Claude 各有一份模板；sandbox/windows 放的是 Windows 上装隔离用的脚本。
+  assert.deepEqual((await readdir(join(root, 'sandbox'))).sort(), ['claude.json', 'cursor.json', 'grok.json', 'kimi.json', 'windows']);
   assert.deepEqual((await readdir(join(root, 'sandbox', 'windows'))).sort(), ['loopback-fence.ps1', 'setup.ps1']);
 });
 test('四种命令使用指定安全参数、模型、输入输出和环境变量', async t => {
