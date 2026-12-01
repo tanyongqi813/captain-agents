@@ -290,6 +290,14 @@ export function resumeCommand(job: Pick<Job, 'id' | 'who' | 'command' | 'session
     args.splice(p, 0, '--session', job.session);
     return { ...cmd, args };
   }
+  if (isolation === 'claude') {
+    const prompts = args.flatMap((arg, index) => arg === '-p' ? [index] : []);
+    const p = prompts[0];
+    if (cmd.login !== 'claude' || prompts.length !== 1 || p === undefined || !args[p + 1] || args.includes('--resume'))
+      throw new Error('第 1 轮的 Claude Code 命令不是预期的样子，没法续接。');
+    args.splice(p, 0, '--resume', job.session);
+    return { ...cmd, args };
+  }
   if (isolation === 'cursor') {
     const agent = args.indexOf('cursor-agent');
     const workspace = args.indexOf('--workspace');

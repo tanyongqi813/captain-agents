@@ -46,6 +46,7 @@ const help = () => `派活工作台：登记、派发和收集本机助手的任
   xagents connect   # 看各家 AI 的接入状态
   xagents connect <claude|codex|grok|cursor|dsh> [--undo]   # 接入；--undo 撤下（dsh 是 DeepSeek Harness）
   xagents login deepseek   # 粘贴官方或中转站 API 钥匙（屏幕上不显示）；中转参数先在应用的“设置 → DeepSeek”填写
+  xagents login claude   # 选择中转站或官方 API key，密钥不回显；订阅方式暂不开放
   xagents guide
     打印指挥手册全文，末尾附这台机器现在的情况（选手设置、额度、各家档案、手头的活）。来指挥的 AI 第一步先运行它
   xagents project add <名字> <仓库路径> [--label 显示名] [--worktree-root 相对路径] [--setup 命令] [--verify 命令] [--deny-read 路径] [--rules 文件] [--budget 停滞,宽限,总上限]
@@ -149,8 +150,8 @@ function parse(args: string[], values: string[] = [], flags: string[] = [], repe
   }
   return { positional, options, switches, one: (key: string) => options[key]?.[0] };
 }
-// 在终端里读一行而不回显（粘贴钥匙用）；不是终端时（比如从管道传进来）直接读完标准输入。
-async function readSecret(question: string): Promise<string> {
+// 在终端里读一行；钥匙不回显，普通回答照常显示。管道输入一次读完，供登录命令的离线测试和脚本使用。
+async function readLine(question: string, hidden: boolean): Promise<string> {
   const input = process.stdin;
   if (!input.isTTY) { let text = ''; for await (const chunk of input) text += chunk; return text; }
   process.stderr.write(question);
@@ -162,13 +163,17 @@ async function readSecret(question: string): Promise<string> {
         for (const ch of chunk) {
           if (ch === '\r' || ch === '\n') { input.off('data', onData); done(text); return; }
           if (ch === '\u0003') { input.off('data', onData); fail(new Error('已取消，没有保存。')); return; }
-          if (ch === '\u007f' || ch === '\b') text = text.slice(0, -1); else text += ch;
+          if (ch === '\u007f' || ch === '\b') {
+            if (text) { text = text.slice(0, -1); if (!hidden) process.stderr.write('\b \b'); }
+          } else { text += ch; if (!hidden) process.stderr.write(ch); }
         }
       };
       input.on('data', onData);
     });
   } finally { input.setRawMode(false); input.pause(); process.stderr.write('\n'); }
 }
+async function readSecret(question: string): Promise<string> { return readLine(question, true); }
+async function readAnswer(question: string): Promise<string> { return readLine(question, false); }
 function arity(values: string[], min: number, max = min) {
   if (values.length < min || values.length > max) throw new Error('参数数量不对，请运行 xagents --help 查看用法。');
 }
@@ -189,10 +194,25 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     }
     if (cmd === 'login') {
       arity(rest, 1);
-      if (rest[0] !== 'deepseek') throw new Error('目前只有 DeepSeek 需要这样登录：xagents login deepseek。其他几家用它们自己的程序登录。');
-      const { loginDeepseek } = await import('../core/workers.ts');
-      await loginDeepseek(await readSecret('请粘贴 DeepSeek 官方或中转站的 API 钥匙（屏幕上不显示），然后按回车：'));
-      console.log('DeepSeek 已登录。钥匙由 Codex 存在派活工作台单独的文件夹里，你自己的 ChatGPT 登录不受影响。');
+      if (rest[0] === 'deepseek') {
+        const { loginDeepseek } = await import('../core/workers.ts');
+        await loginDeepseek(await readSecret('请粘贴 DeepSeek 官方或中转站的 API 钥匙（屏幕上不显示），然后按回车：'));
+        console.log('DeepSeek 已登录。钥匙由 Codex 存在派活工作台单独的文件夹里，你自己的 ChatGPT 登录不受影响。');
+        return 0;
+      }
+      if (rest[0] !== 'claude') throw new Error('目前这条登录命令只支持 DeepSeek 和 Claude Code：xagents login deepseek 或 xagents login claude。');
+      const piped = process.stdin.isTTY ? undefined : (await readSecret('')).split(/\r?\n/);
+      const take = async (question: string, hidden = false) => piped ? (piped.shift() ?? '') : hidden ? readSecret(question) : readAnswer(question);
+      const answer = await take('请选择 Claude Code 登录方式（1 中转站 / 2 官方 API key / 3 订阅）：');
+      const mode = ({ '1': 'relay', '中转站': 'relay', relay: 'relay', '2': 'api_key', '官方 API key': 'api_key', api_key: 'api_key', '3': 'subscription', '订阅': 'subscription', subscription: 'subscription' } as const)[answer];
+      if (!mode) throw new Error('登录方式不认识，请输入 1、2 或 3。');
+      if (mode === 'subscription') throw new Error('订阅方式要先能查到用量才开放。');
+      const baseUrl = mode === 'relay' ? await take('请输入中转站的 https 接口地址：') : undefined;
+      const token = await take(mode === 'relay' ? '请粘贴中转站令牌（屏幕上不显示），然后按回车：' : '请粘贴官方 API key（屏幕上不显示），然后按回车：', true);
+      if (piped?.some(line => line !== '')) throw new Error('登录输入行数不对，没有保存。');
+      const { writeClaudeCredentials } = await import('../core/claude-credentials.ts');
+      await writeClaudeCredentials({ schema: 1, mode, ...(baseUrl !== undefined ? { baseUrl } : {}), token });
+      console.log('Claude Code 登录已保存。');
       return 0;
     }
     if (cmd === 'guide') {
