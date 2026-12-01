@@ -1,7 +1,7 @@
 # TASK-047 — 桌面白屏复现与恢复入口
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `Medium`
 - dependencies: `none`
@@ -41,5 +41,5 @@
 错误提示应脱敏，恢复操作保留用户数据。
 
 ## 微批边界
-- expected_primary_files: `1–3`
+- expected_primary_files: `3`
 - exception_reason: `none`

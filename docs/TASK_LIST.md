@@ -50,7 +50,7 @@
 | [TASK-044](tasks/TASK-044.md) | 已通过任务的旧无人看守记录归档 | DRAFT | P2 | Medium | TASK-042 | none |
 | [TASK-045](tasks/TASK-045.md) | 修复胶囊自动续跑与执行器回退 | PASSED_WITH_NOTES | P1 | High | TASK-028 | none |
 | [TASK-046](tasks/TASK-046.md) | 拆分子任务模型与自动汇合 | PASSED_WITH_NOTES | P1 | High | TASK-045 | none |
-| [TASK-047](tasks/TASK-047.md) | 桌面白屏复现与恢复入口 | DRAFT | P1 | Medium | none | none |
+| [TASK-047](tasks/TASK-047.md) | 桌面白屏复现与恢复入口 | PASSED_WITH_NOTES | P1 | Medium | none | none |
 | [TASK-048](tasks/TASK-048.md) | 异步执行登记与报告领取协议 | DRAFT | P2 | High | none | none |
 | [TASK-049](tasks/TASK-049.md) | 公开 HTTPS 中继与例程回报联调 | DRAFT | P2 | High | TASK-048 | none |
 | [TASK-050](tasks/TASK-050.md) | 异步选手配置与手动派发 | DRAFT | P2 | High | TASK-049 | none |

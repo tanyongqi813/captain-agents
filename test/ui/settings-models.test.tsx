@@ -2,6 +2,8 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { Settings } from '../../app/renderer/components/Settings.tsx';
 import { modelNote } from '../../app/renderer/components/ModelPicker.tsx';
+import { App } from '../../app/renderer/App.tsx';
+import { RenderErrorBoundary } from '../../app/renderer/ui/RenderErrorBoundary.tsx';
 import type { View } from '../../src/core/view-types.ts';
 import { fixtureBridge, fixtureView } from './fixtures.tsx';
 
@@ -151,6 +153,105 @@ test('管理模型：别的厂家没有“手动添加”这一行', async () =>
   fireEvent.click(within(group('DeepSeek')).getByRole('button', { name: /管理模型/ }));
   const dialog = await screen.findByRole('dialog', { name: '管理模型：DeepSeek' });
   expect(within(dialog).queryByRole('group', { name: '手动添加模型' })).toBeNull();
+});
+
+// 两个动态模型：Codex 目录里新发现的，和 DeepSeek 通道里新发现的。保存后立刻推一版完整视图，再冷启动读同一份。
+function dynamicView(): View {
+  const view = modelsView();
+  view.models.channels[1].models.push(model('deepseek-v4-extra', 'DeepSeek Extra', { who: 'deepseek-extra', fresh: true, efforts: ['high'] }));
+  return view;
+}
+function keptView(base: View, channelName: string, ids: string[]): View {
+  const next = structuredClone(base);
+  const channel = next.models.channels.find(item => item.channel === channelName);
+  if (!channel) throw new Error('缺少模型通道');
+  for (const item of channel.models) {
+    if (!ids.includes(item.model)) continue;
+    item.kept = true;
+    item.fresh = false;
+    if (!next.roster.some(row => row.who === item.who)) {
+      next.roster.push({ who: item.who, name: channel.name, model: item.shown, efforts: item.efforts, fastSupported: item.fast });
+    }
+    next.workers[item.who] = { name: channel.name, model: item.shown, icon: channel.icon };
+  }
+  return next;
+}
+async function saveChecked(channelName: string, label: string) {
+  fireEvent.click(within(group(channelName)).getByRole('button', { name: /管理模型/ }));
+  const dialog = await screen.findByRole('dialog', { name: `管理模型：${channelName}` });
+  fireEvent.click(within(dialog).getByRole('checkbox', { name: label }));
+  fireEvent.click(within(dialog).getByRole('button', { name: '保存' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: `管理模型：${channelName}` })).toBeNull());
+}
+
+test('保存两个动态模型后立刻刷新，再冷启动，完整视图仍能打开选手页', async () => {
+  let current = dynamicView();
+  let push: ((view: View) => void) | undefined;
+  const modelsKeep = vi.fn(async (channel: string, ids: string[]) => { current = keptView(current, channel, ids); push?.(current); });
+  const setSettings = vi.fn();
+  window.xa = fixtureBridge({
+    getView: async () => current,
+    onView: callback => { push = callback; return () => {}; },
+    modelsKeep,
+    setSettings,
+  });
+  const shown = render(<RenderErrorBoundary><App /></RenderErrorBoundary>);
+  fireEvent.click(await screen.findByRole('button', { name: '设置' }));
+  fireEvent.click(await screen.findByRole('tab', { name: '选手与模型' }));
+  await screen.findByText(/关掉的不会被派活/);
+  await saveChecked('Codex', '保留 GPT-6.1 Sol');
+  await saveChecked('DeepSeek', '保留 DeepSeek Extra');
+  expect(modelsKeep).toHaveBeenNthCalledWith(1, 'codex', ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6-luna']);
+  expect(modelsKeep).toHaveBeenNthCalledWith(2, 'deepseek', ['deepseek-v4-pro', 'deepseek-v4-extra']);
+  expect(screen.getByRole('group', { name: 'Codex · GPT-6.1 Sol' })).toBeTruthy();
+  expect(screen.getByRole('group', { name: 'DeepSeek · DeepSeek Extra' })).toBeTruthy();
+  expect(screen.queryByText('界面没能显示出来')).toBeNull();
+  expect(setSettings).not.toHaveBeenCalled();
+  shown.unmount();
+  const coldKeep = vi.fn(async () => {});
+  const coldSettings = vi.fn();
+  const getView = vi.fn(async () => current);
+  window.xa = fixtureBridge({ getView, onView: () => () => {}, modelsKeep: coldKeep, setSettings: coldSettings });
+  render(<RenderErrorBoundary><App /></RenderErrorBoundary>);
+  fireEvent.click(await screen.findByRole('button', { name: '设置' }));
+  fireEvent.click(await screen.findByRole('tab', { name: '选手与模型' }));
+  expect(await screen.findByRole('group', { name: 'Codex · GPT-6.1 Sol' })).toBeTruthy();
+  expect(screen.getByRole('group', { name: 'DeepSeek · DeepSeek Extra' })).toBeTruthy();
+  expect(screen.queryByText('界面没能显示出来')).toBeNull();
+  expect(getView).toHaveBeenCalled();
+  expect(coldKeep).not.toHaveBeenCalled();
+  expect(coldSettings).not.toHaveBeenCalled();
+});
+
+test('刷新后的名单里有模型、展示信息没有时，恢复页接住且不改设置', async () => {
+  let current = dynamicView();
+  let push: ((view: View) => void) | undefined;
+  const modelsKeep = vi.fn();
+  const setSettings = vi.fn();
+  window.xa = fixtureBridge({
+    getView: async () => current,
+    onView: callback => { push = callback; return () => {}; },
+    modelsKeep,
+    setSettings,
+  });
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    render(<RenderErrorBoundary><App /></RenderErrorBoundary>);
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }));
+    fireEvent.click(await screen.findByRole('tab', { name: '选手与模型' }));
+    await screen.findByText(/关掉的不会被派活/);
+    const broken = structuredClone(current);
+    broken.roster.push({ who: 'codex-gap', name: 'Codex', model: '缺口模型', efforts: ['high'], fastSupported: false });
+    act(() => push?.(broken));
+    expect((await screen.findByRole('alert')).textContent).toBe('界面没能显示出来。已经保存的设置还在。');
+    const page = document.body.textContent ?? '';
+    expect(page).not.toContain('缺口模型');
+    expect(page).not.toContain('codex-gap');
+    expect(setSettings).not.toHaveBeenCalled();
+    expect(modelsKeep).not.toHaveBeenCalled();
+  } finally {
+    errors.mockRestore();
+  }
 });
 
 test('选手与模型：没列出来的厂家在表下面用一行小字写原因；一家都没列出来时这一页还在，只剩这一行', async () => {

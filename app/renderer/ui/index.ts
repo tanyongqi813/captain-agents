@@ -15,6 +15,7 @@ export { ColorField } from './ColorField.tsx';
 export { Elapsed } from './Elapsed.tsx';
 export { ConfirmDialog, Modal, CloseButton, TaskHead, hasNestedModal } from './Modal.tsx';
 export { EmptyState, Panel, Section } from './Panel.tsx';
+export { RenderErrorBoundary } from './RenderErrorBoundary.tsx';
 export { QuotaRing } from './QuotaRing.tsx';
 export { RichText } from './RichText.tsx';
 export { Segmented } from './Segmented.tsx';
