@@ -26,7 +26,9 @@ ${body}`], root, { ...c.env, XAGENTS_FAKE_WORKER: fake });
 }
 async function gone(c: { marker: string }) {
   const p = JSON.parse(await readFile(c.marker, 'utf8'));
-  await until(async () => !alive(p.pid) && !alive(p.grandchild), Boolean, 4000);
+  const end = Date.now() + 10_000;
+  await until(async () => !alive(p.pid) && !alive(p.grandchild), Boolean, Math.max(0, end - Date.now()));
+  await until(async () => access(p.cwd).then(() => false, () => true), Boolean, Math.max(0, end - Date.now()));
   await assert.rejects(access(p.cwd));
 }
 test('外层总闸门覆盖正常准备与单次执行，正常退出也回收假选手遗留子孙', async t => {

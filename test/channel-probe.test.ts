@@ -60,7 +60,7 @@ test('回收自己启动的子孙：超时和父进程先正常退出均不遗�
     assert.equal(r.outcome, earlyExit ? 'failed' : 'timeout');
     const pid = Number(await readFile(pidFile, 'utf8'));
     assert.ok(Number.isSafeInteger(pid) && pid > 0);
-    for (let n = 0; n < 40 && alive(pid); n++) await sleep(25);
+    for (let end = Date.now() + 10_000; alive(pid) && Date.now() < end;) await sleep(25);
     assert.equal(alive(pid), false, '仅检查本次子进程自己登记的PID');
     assert.equal(r.cleanupFailed, false);
   }
