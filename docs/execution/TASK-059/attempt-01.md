@@ -2,7 +2,7 @@
 
 - handoff_contract: `1`
 - capsule_schema: `2`
-- dispatch_state: `READY`
+- dispatch_state: `CLOSED`
 - planning_source: `docs/tasks/TASK-059.md`
 - task_id: `TASK-059`
 - attempt: `01`
@@ -36,12 +36,11 @@
 1. `src/cli/cli.ts` — `cmd === 'plan'` 分支（约第 300 行）与 `help()`。
 2. `src/core/plan-dispatch.ts` — `planDispatch`、`PlanDispatchInput`（只读）。
 3. `guide/commander.md` — 规划派发说明。
-4. `test/plan-dispatch.test.ts` — 夹具参考，新命令的测试可以加在这里或新建 `test/plan-cli.test.ts`。
+4. `test/plan-dispatch.test.ts` — 夹具参考（只读），新命令的测试写在新建的 `test/plan-cli.test.ts`。
 
 ## 修改白名单
 - `src/cli/cli.ts`
 - `guide/commander.md`
-- `test/plan-dispatch.test.ts`
 - `test/plan-cli.test.ts`
 - max_modified_files: `3`
 

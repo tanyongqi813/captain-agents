@@ -1,11 +1,11 @@
 # TASK-059 — 命令行按执行胶囊派活
 
 - handoff_contract: `1`
-- status: `READY`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `Medium`
 - dependencies: `TASK-053[PASSED|PASSED_WITH_NOTES]`
-- current_attempt: `01`
+- current_attempt: `none`
 
 ## 业务结果
 在终端里指挥的负责人（Claude Code、Codex 或别的 AI）能用一条命令，按项目规划里当前 `READY` 的执行胶囊派活，校验和桌面应用的“派发”按钮完全一样。
