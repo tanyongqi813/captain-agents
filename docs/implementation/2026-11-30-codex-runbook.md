@@ -6,6 +6,8 @@
 
 工作台完整落地前，负责人直接调用 Codex 或 Cursor 的命令行派活，不经过 xagents（主人 2026-11-30 定）。Codex 额度不够时改用 Cursor。Cursor 只用主人在工作台设置里开着的模型，目前是 Grok 4.7（`grok-4.7-high`）；Cursor 里的 Claude、Sonnet 主人关着，不要用。
 
+负责人派活和复跑测试只用 `scripts/lead/dispatch.sh` 与 `scripts/lead/verify.sh`。每轮只准备提示词和参数。同一轮次已有记录时保留结果，另用新的轮次标签复跑。**负责人不得修改 `scripts/lead/` 下的脚本。需要改动时先问主人，经批准后交执行者修改并独立复审。**
+
 ### 选谁
 
 - 难度 High、安全敏感（隔离、凭据、权限、额度）或改动面大的：Codex。
@@ -29,7 +31,14 @@
 - 结束时按胶囊末尾“精简 Implementation Report（固定格式）”输出报告，用中文；<本轮报告的额外要求>。
 ```
 
-3. 在后台启动执行者（执行者一跑就是几十分钟，不要在前台等；这一步要联网，会请求主人批准）：
+3. 在后台启动执行者，参数只给通道和轮次。工具要求审批时走工具流程。
+
+   ```sh
+   scripts/lead/dispatch.sh cursor TASK-047-a01
+   scripts/lead/dispatch.sh codex TASK-052-a01
+   ```
+
+   下列命令供脚本维护时核对参数及首次实现时启动。日常派活统一调用固定脚本。
 
    Cursor：
    ```
@@ -55,17 +64,13 @@
 
 | 顺序 | 任务 | 说明 |
 |---|---|---|
-| 1 | TASK-052 拆分推进器 | 只搬移代码；建议一轮只拆一个文件；062 要等它 |
-| 2 | TASK-054 拆分子任务恢复现场失效时转交主人 | 小活；等 052 第 1 轮收口再开（测试会导入正在拆的推进器，见交接说明 5.1） |
-| 1 | TASK-047 桌面白屏复现与恢复入口 | 可以和 052 并行；先改 `docs/ui-spec.md` 再改界面；要截图检查浅色、深色、窄窗口 |
-| 2 | TASK-062 自动负责人可选 Claude Code | 等 052 |
-| 2 | TASK-057 停滞看管接入生产 | 先只对 Cursor 开放，缺省关闭 |
-| 3 | TASK-043 前置解除后的自动规划与激活 | 多项目同时跑、每项目一条线；授权只在桌面给；负责人可自动把草稿改成可派发（主人 2026-12-01 定，见任务说明） |
+| 1 | TASK-072 桌面设置 Cursor 停滞处理 | 界面规范已更新 |
+| 2 | TASK-043 前置解除后的自动规划与激活 | 多项目同时跑、每项目一条线；授权只在桌面给；负责人可自动把草稿改成可派发（主人 2026-12-01 定，见任务说明） |
 | 3 | TASK-069 桌面无人看守授权页 | 等 043 |
-| 4 | TASK-066 派活起点可选、TASK-058 通道探测手动入口、TASK-068 Codex 额度显示 | 工作台正式启用前完成；058 修好后全量测试才稳定全绿 |
+| 4 | TASK-066 派活起点可选、TASK-058 通道探测手动入口、TASK-068 Codex 额度显示 | 工作台正式启用前完成 |
 | 之后 | TASK-065 规划技能纳入仓库、TASK-051 单一权威记录 | 051 动手前先写 ADR-006，等主人确认 |
 
-已完成或取消的不再列出：028、053、059、060、061、063、064、067 已收口；018、055、056 主人取消；026 冻结回草稿，030 保持草稿；044、048～050 是 P2 草稿，暂不排期。
+已完成或取消的不再列出：028、047、052、053、054、057、059～064、067、070、071、073、074 已收口；018、055、056 主人取消；026 冻结回草稿，030 保持草稿；044、048～050 是 P2 草稿，暂不排期。
 
 ## 每个任务一轮的流程
 
@@ -74,7 +79,7 @@
    - `./bin/xagents plan verify captain-agents`（工作台权威；唯一允许的错误是 TASK-033 那条老问题，见交接说明）
    - `python3 ~/.codex/skills/architect-pm-handoff/scripts/validate_handoff_artifacts.py --repo . --mode dispatch --task docs/tasks/TASK-xxx.md --capsule docs/execution/TASK-xxx/attempt-NN.md`
 3. **派活**：按上面“派活步骤”在后台启动，等 `.exit` 出现再复审。
-4. **复审**：看实际 diff，不只看报告；在隔离外复跑胶囊里的定向验证，收口前跑一次全量（`npm run typecheck`、`npm test`、`npm run test:ui`，带临时 `XAGENTS_HOME`）。执行者在隔离里跑不了 `ps` 的用例，负责人要在隔离外补跑。
+4. **复审**：看实际 diff，不只看报告。在隔离外用 `scripts/lead/verify.sh TASK-xxx-aNN [test/下的测试文件…]`。它依次跑类型检查、给出的定向测试、全量核心和界面测试，每套用独立临时 `XAGENTS_HOME`，结果写 `/tmp/captain-lead/<轮次>.verify-*.log` 和对应 `.exit`。执行者在隔离里跑不了 `ps` 的用例，负责人用这个入口补跑。
 5. **写复审记录** `docs/reviews/TASK-xxx/attempt-NN.md`（格式照抄最近的），再用 `--mode review` 校验一遍：
    - 通过：verdict 写 `PASSED_WITH_NOTES` 或 `PASSED`，`task_status` 一律写 `PASSED`，`next_action: none`；胶囊改成 `CLOSED`；任务说明和 TASK_LIST 写复审结论、`current_attempt: none`。
    - 要返工：verdict 写 `CHANGES_REQUESTED`，`task_status: READY_FOR_CORRECTION`；有 active finding 时 `next_action: correction`、下一轮胶囊 `revision_reason: changes_requested`；只是执行者停在半路（没有新问题）时用 `checkpoint_resume`。**任务说明和 TASK_LIST 的状态要写回 `READY`**，否则平台认为不可派发。
@@ -88,5 +93,6 @@
 
 ## 什么时候必须停下来问主人
 
+- 要修改 `scripts/lead/` 下的固定派活或验证脚本。
 - 架构选择（TASK-051 的 ADR-006）、新依赖、新权限或凭据。
 - 要放宽规则才能往下走。
