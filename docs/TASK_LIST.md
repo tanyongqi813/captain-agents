@@ -57,15 +57,15 @@
 | [TASK-051](tasks/TASK-051.md) | 规划存储收敛为单一权威记录 | DRAFT | P2 | High | TASK-028 | none |
 | [TASK-052](tasks/TASK-052.md) | 拆分无人看守推进器 | PASSED_WITH_NOTES | P2 | Medium | TASK-045 | none |
 | [TASK-053](tasks/TASK-053.md) | 测试基线修复 | PASSED_WITH_NOTES | P1 | Low | none | none |
-| [TASK-054](tasks/TASK-054.md) | 拆分子任务恢复现场失效时转交主人 | DRAFT | P1 | Medium | TASK-053 | none |
+| [TASK-054](tasks/TASK-054.md) | 拆分子任务恢复现场失效时转交主人 | PASSED_WITH_NOTES | P1 | Medium | TASK-053 | none |
 | [TASK-055](tasks/TASK-055.md) | 成本资料页面与专用桥迁入主仓（主人已取消） | BLOCKED | P1 | High | TASK-053 | none |
 | [TASK-056](tasks/TASK-056.md) | 本地预算双账本接入派发与运行（主人已取消） | BLOCKED | P1 | High | TASK-055 | none |
-| [TASK-057](tasks/TASK-057.md) | 停滞看管接入生产 | DRAFT | P1 | High | TASK-053 | none |
+| [TASK-057](tasks/TASK-057.md) | Cursor 停滞看管接入生产 | PASSED_WITH_NOTES | P1 | High | TASK-053 | none |
 | [TASK-058](tasks/TASK-058.md) | 通道探测手动入口与审批时钟 | DRAFT | P2 | Medium | TASK-053 | none |
 | [TASK-059](tasks/TASK-059.md) | 命令行按执行胶囊派活 | PASSED_WITH_NOTES | P1 | Medium | TASK-053 | none |
 | [TASK-060](tasks/TASK-060.md) | Claude Code 选手真机探针 | PASSED_WITH_NOTES | P1 | High | none | none |
 | [TASK-061](tasks/TASK-061.md) | Claude Code 选手接入 | PASSED_WITH_NOTES | P1 | High | TASK-060, TASK-053 | none |
-| [TASK-062](tasks/TASK-062.md) | 自动负责人可选 Claude Code | DRAFT | P1 | High | TASK-061, TASK-067, TASK-052 | none |
+| [TASK-062](tasks/TASK-062.md) | 自动负责人可选 Claude Code（核心和命令行） | PASSED_WITH_NOTES | P1 | High | TASK-061, TASK-067, TASK-052 | none |
 | [TASK-063](tasks/TASK-063.md) | 进程回收测试在全量并发下稳定通过 | PASSED_WITH_NOTES | P1 | Low | none | none |
 | [TASK-064](tasks/TASK-064.md) | 新项目规划必须通过工作台校验 | PASSED_WITH_NOTES | P1 | Low | none | none |
 | [TASK-065](tasks/TASK-065.md) | 规划技能纳入仓库并与工作台契约同步 | DRAFT | P2 | Medium | none | none |
@@ -73,6 +73,11 @@
 | [TASK-067](tasks/TASK-067.md) | Claude Code 选手登录、续接与设置页名单修正 | PASSED_WITH_NOTES | P1 | Medium | TASK-061 | none |
 | [TASK-068](tasks/TASK-068.md) | Codex 额度显示读到旧数据 | DRAFT | P2 | Medium | none | none |
 | [TASK-069](tasks/TASK-069.md) | 桌面应用里的无人看守授权页 | DRAFT | P1 | Medium | TASK-043 | none |
+| [TASK-070](tasks/TASK-070.md) | 桌面选择缺省自动负责人 | PASSED_WITH_NOTES | P1 | Medium | TASK-062 | none |
+| [TASK-071](tasks/TASK-071.md) | 缺省自动负责人设置回归预期 | PASSED_WITH_NOTES | P1 | Low | TASK-062 | none |
+| [TASK-072](tasks/TASK-072.md) | 桌面设置 Cursor 停滞处理 | DRAFT | P1 | Medium | TASK-057 | none |
+| [TASK-073](tasks/TASK-073.md) | 固定负责人派活与验证脚本 | PASSED_WITH_NOTES | P1 | Medium | none | none |
+| [TASK-074](tasks/TASK-074.md) | macOS 回收进程组时把只剩僵尸的组当成已回收 | PASSED | P1 | Medium | none | none |
 
 ## 当前阶段
 
@@ -89,9 +94,14 @@
   - Claude Code 当负责人（[ADR-007](decisions/ADR-007-claude-code-lead.md)，2026-11-30 主人定两种都要）：已用 `xagents connect claude` 接入。053 之后先做 059（命令行按胶囊派活）；060 真机探针可以并行，由负责人在隔离外跑；接着 061 → 062（062 等 052 拆完）。
   - 规划技能（2026-11-30）：`~/.claude/skills/architect-pm-handoff` 是指向 Codex 那份的链接，两边共用；技能的自动提交和自动 push 已关闭，由主人提交。新项目规划必须通过 `xagents plan verify`，写进共享规矩见 TASK-064。同日给技能补了复审止损（与 ADR-005 一致）、通过后的状态写法、有工作台时只走 xagents 派活；技能纳入仓库并与契约同步见 TASK-065。
   - **开发通道（主人 2026-11-30 定）**：工作台完整落地前，本项目的开发只用 Codex 和 Cursor，由负责人直接调用命令行（`codex exec` 加 `workspace-write`、`cursor-agent -p` 加 `--sandbox enabled`），在主工作区改动，负责人复审并在隔离外复跑测试。这是对常驻规矩“派活一律用 xagents”的明确例外；落地后再切到 xagents。Cursor 只用主人设置里开着的模型（目前是 Grok 4.7）。
+  - **2026-12-02 排查**：全量测试反复出现的三项通道探测回收失败是同一个产品缺陷（macOS 给只剩僵尸的进程组发信号返回 EPERM），也影响正式派活；修复立为 TASK-074（P1，下一个做），见 [排查报告](implementation/2026-12-02-task-058-cleanup-root-cause.md)。
   - **2026-12-01 交接**：负责人从 Claude Code 交给 Codex，先读 [交接说明](implementation/2026-12-01-lead-handoff.md)。
   - Codex 按 [执行手册](implementation/2026-11-30-codex-runbook.md) 一次推进一个任务。
-  - **本轮暂停点**：047、052 已带备注收口。主人重启终端后从 TASK-054 恢复，详见[负责人交接说明](implementation/2026-12-01-lead-handoff.md)。
+  - **本轮进度**：047、052、054 已带备注收口。054 定向恢复测试 12/12 通过，真机冒烟待验。后续按手册推进 TASK-062。[054 复审记录](reviews/TASK-054/attempt-01.md)
+  - TASK-062 核心和命令行、TASK-071 设置回归、TASK-070 桌面设置与启动弹窗均已带备注收口。最新全量核心只剩 TASK-058 已登记的执行阶段回收超时。[070 复审记录](reviews/TASK-070/attempt-01.md)
+  - TASK-057 已带备注收口。Cursor 三档的核心和回交证据已核对，默认关。桌面 TASK-072 依更新后的界面规范后续接入。真实校准和通道冒烟仍待验。[057 复审记录](reviews/TASK-057/attempt-03.md)
+  - TASK-073 已带备注收口。固定脚本已用于隔离外复跑，后续派活和验证统一用它们。修改脚本先问主人。本轮联合定向 265/265、全量界面 387/387、全量核心 1535 通过 10 跳过，3 项失败均归 TASK-058。[073 复审记录](reviews/TASK-073/attempt-02.md)
+  - TASK-074 已收口。macOS 进程组回收修复后，四个受保护用例满载各连续通过 10 次。全量核心 1542 通过、10 跳过、0 失败，界面 387/387。TASK-058 保留手动入口和单调时钟检查。[074 复审记录](reviews/TASK-074/attempt-01.md)
 
 - 2026-11-03实际恢复推进：046 current13正常独立子执行/共享预算/安全隔离/独立汇合已接，F-15已修；029 current07正常CLI候选回退与网络快照保持。整体未完成，不标整Task PASSED。剩余范围和统一复审检查点见 implementation/2026-11-03-remaining-delivery.md；下一首要子correct/有界运行恢复，再按真实依赖推进043/026。
 
