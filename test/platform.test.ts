@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix, win32 } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { backgroundSpawn, expandHomePath, findSh, isWindows, killTree, relativeInside, samePath, shell, stillRunning, treeOf, treeSpawn } from '../src/core/platform.ts';
+import { backgroundSpawn, expandHomePath, findSh, isWindows, killPosixGroup, killTree, relativeInside, samePath, shell, stillRunning, treeOf, treeSpawn } from '../src/core/platform.ts';
 import { alive } from '../src/core/fsx.ts';
 import { processMatches, processSince } from '../src/core/platform.ts';
 import { leftBy } from '../src/core/job.ts';
@@ -189,6 +189,126 @@ test('killTree：父进程先退了，留下的子孙照样收走', async () => 
 test('killTree：进程号无效或树已经不在，不报错', () => {
   killTree(undefined, 'SIGKILL'); killTree(0, 'SIGKILL'); killTree(-5, 'SIGKILL');
   killTree(2 ** 30, 'SIGKILL', Date.now());
+});
+
+const groupPermissionError = Object.assign(new Error('发组信号失败'), { code: 'EPERM' });
+const denyGroupSignal = () => { throw groupPermissionError; };
+const processTable = (stdout: string) => ({ status: 0, signal: null, stderr: '', stdout });
+
+test('killTree 单元：macOS 仅在 EPERM 后确认空组或只剩僵尸', () => {
+  for (const stdout of ['  1  1 Ss\n  900  900 R+\n', '  1  1 Ss\n  42  42 Z\n  43  42 ZN \n']) {
+    let signalled = false;
+    let queries = 0;
+    killPosixGroup(42, 'SIGTERM', 'darwin', (pid, signal) => {
+      assert.deepEqual([pid, signal], [-42, 'SIGTERM']);
+      signalled = true;
+      denyGroupSignal();
+    }, (file, args, options) => {
+      queries++;
+      assert.ok(signalled);
+      assert.equal(file, '/bin/ps');
+      assert.deepEqual(args, ['-A', '-o', 'pid=,pgid=,stat=']);
+      assert.equal(options.shell, false);
+      assert.ok(options.timeout! > 0 && options.maxBuffer! > 0);
+      return processTable(stdout);
+    });
+    assert.equal(queries, 1);
+  }
+});
+
+test('killTree 单元：有活成员或进程表不可靠时抛原始 EPERM', () => {
+  const zombies = processTable('1 1 Ss\n42 42 Z\n');
+  const snapshots = [
+    processTable('1 1 Ss\n42 42 Z\n43 42 T\n'),
+    processTable('1 1 Ss\n42 42 ?\n'),
+    processTable('1 1 Ss\n42 42 Z\n坏行\n'),
+    processTable('1 1 Ss\n42 42 Zgarbage\n'),
+    processTable('1 1 Ss\n42 42 Z'),
+    processTable(''),
+    processTable('\n'),
+    { ...zombies, status: 1 },
+    { ...zombies, status: null, signal: 'SIGKILL' as const },
+    { ...zombies, stderr: 'ps: incomplete\n' },
+    { ...zombies, error: Object.assign(new Error('超时'), { code: 'ETIMEDOUT' }) },
+    { ...zombies, error: Object.assign(new Error('输出超过上限'), { code: 'ENOBUFS' }) },
+  ];
+  for (const snapshot of snapshots) {
+    assert.throws(() => killPosixGroup(42, 'SIGKILL', 'darwin', denyGroupSignal, () => snapshot),
+      error => error === groupPermissionError, JSON.stringify(snapshot));
+  }
+  assert.throws(() => killPosixGroup(42, 'SIGKILL', 'darwin', denyGroupSignal, () => { throw new Error('查询启动失败'); }),
+    error => error === groupPermissionError);
+});
+
+test('killTree 单元：正常发信号、ESRCH、其他错误和 Linux EPERM 都不查进程表', () => {
+  let queries = 0;
+  const unexpectedQuery = () => { queries++; return processTable('1 1 Ss\n'); };
+  const missing = Object.assign(new Error('组已不存在'), { code: 'ESRCH' });
+  const invalid = Object.assign(new Error('无效信号'), { code: 'EINVAL' });
+  killPosixGroup(42, 'SIGKILL', 'darwin', () => true, unexpectedQuery);
+  killPosixGroup(42, 'SIGKILL', 'darwin', () => { throw missing; }, unexpectedQuery);
+  assert.throws(() => killPosixGroup(42, 'SIGKILL', 'darwin', () => { throw invalid; }, unexpectedQuery),
+    error => error === invalid);
+  assert.throws(() => killPosixGroup(42, 'SIGKILL', 'linux', denyGroupSignal, unexpectedQuery),
+    error => error === groupPermissionError);
+  assert.equal(queries, 0);
+});
+
+// 父进程一直持有子进程，收到 stdin 的 EOF 后亲自 waitpid。即使测试异常退出也会收到 EOF。
+const zombieGroupFixture = String.raw`
+use strict;
+use warnings;
+use POSIX qw(setpgid _exit);
+$| = 1;
+my $child = fork();
+die "fork: $!" unless defined $child;
+if ($child == 0) {
+  _exit(1) unless defined setpgid(0, 0);
+  _exit(0);
+}
+print "$child\n";
+my $input = '';
+vec($input, fileno(STDIN), 1) = 1;
+select($input, undef, undef, 15);
+my $reaped = waitpid($child, 0);
+die "waitpid or setpgid failed" unless $reaped == $child && $? == 0;
+`;
+
+test('killTree macOS 真机：只剩僵尸的组原始信号报 EPERM，回收成功（连续 10 次）', {
+  skip: process.platform !== 'darwin' && '只有 macOS 的僵尸进程组会报这个 EPERM',
+}, async t => {
+  for (let round = 1; round <= 10; round++) {
+    const helper = spawn('/usr/bin/perl', ['-e', zombieGroupFixture], { timeout: 20_000, killSignal: 'SIGKILL' });
+    const closed = new Promise<number | null>(resolve => helper.once('close', resolve));
+    let stdout = '', stderr = '', launchError: Error | undefined;
+    helper.once('error', error => { launchError = error; });
+    helper.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk; });
+    helper.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+    try {
+      const pidText = await until(async () => {
+        assert.ifError(launchError);
+        return stdout;
+      }, text => text.endsWith('\n'), 5000);
+      assert.match(pidText, /^[1-9]\d*\n$/);
+      const pid = Number(pidText);
+      assert.ok(Number.isSafeInteger(pid) && pid !== helper.pid && pid !== process.pid);
+      await until(async () => {
+        const snapshot = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'pid=,pgid=,stat='], {
+          encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 4096, env: { LC_ALL: 'C' },
+        });
+        assert.ifError(snapshot.error);
+        assert.equal(snapshot.status, 0, snapshot.stderr);
+        const fields = snapshot.stdout.trim().split(/\s+/);
+        return fields.length === 3 && fields[0] === String(pid) && fields[1] === String(pid) && fields[2].startsWith('Z');
+      }, Boolean, 5000);
+      assert.throws(() => process.kill(-pid, 'SIGKILL'), { code: 'EPERM' });
+      assert.doesNotThrow(() => killTree(pid, 'SIGKILL'));
+    } finally {
+      helper.stdin.destroy();
+      assert.equal(await closed, 0, stderr);
+    }
+    t.diagnostic(`第 ${round}/10 次：看到 Z，原始信号报 EPERM，killTree 返回，辅助父进程已回收子进程`);
+  }
 });
 
 test('Windows 的 PowerShell 脚本只用 ASCII 字符：系统自带的 PowerShell 按本机代码页读没有 BOM 的脚本，别的字符会被读坏', async () => {

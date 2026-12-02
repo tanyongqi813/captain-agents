@@ -1,6 +1,7 @@
 // 两种系统做法不同的地方集中在这里：起进程、停整棵进程树、跑一条外壳命令。
 // 别处不再各写各的 process.platform 判断；规则见 docs/design-windows.md 第 5 节。
 import { spawnSync } from 'node:child_process';
+import type { SpawnSyncOptionsWithStringEncoding, SpawnSyncReturns } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import path, { dirname, join } from 'node:path';
 import { processRows } from './native-windows.ts';
@@ -109,6 +110,41 @@ export function assertTreeControl(): void {
   if (isWindows) processRows();
 }
 
+type ProcessTableQuery = (file: string, args: readonly string[], options: SpawnSyncOptionsWithStringEncoding) =>
+  Pick<SpawnSyncReturns<string>, 'status' | 'signal' | 'stdout' | 'stderr' | 'error'>;
+
+function macGroupIsGone(pgid: number, query: ProcessTableQuery): boolean {
+  try {
+    const result = query('/bin/ps', ['-A', '-o', 'pid=,pgid=,stat='], {
+      encoding: 'utf8', env: { LC_ALL: 'C' }, shell: false, timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024,
+    });
+    const { stdout } = result;
+    if (result.error || result.status !== 0 || result.signal !== null || result.stderr !== '' || !stdout?.endsWith('\n')) return false;
+    // 查的是整张进程表。空输出、半行或格式错误都不能证明目标组已空。
+    for (const line of stdout.slice(0, -1).split('\n')) {
+      const row = /^[ \t]*(\d+)[ \t]+(\d+)[ \t]+([IRSTUZ?][+<>AELNSsVWX]*)[ \t]*$/.exec(line);
+      if (!row || !Number.isSafeInteger(Number(row[1])) || !Number.isSafeInteger(Number(row[2]))) return false;
+      if (Number(row[2]) === pgid && !row[3].startsWith('Z')) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 单独注入发信号和查进程表的边界，便于用替身验证各系统的错误处理。
+export function killPosixGroup(pid: number, signal: TreeSignal, platform = process.platform,
+  sendSignal: (pid: number, signal: TreeSignal) => unknown = process.kill, query: ProcessTableQuery = spawnSync): void {
+  try { sendSignal(-pid, signal); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return;
+    // macOS 会对只剩僵尸的组报 EPERM；只有进程表确认没有活成员才能放过。
+    if (platform === 'darwin' && code === 'EPERM' && macGroupIsGone(pid, query)) return;
+    throw error;
+  }
+}
+
 // 停掉 pid 带出来的整棵进程树；树已经不在了不算错。
 // macOS：给进程组发信号（pid 必须是用 treeSpawn 起的组长）。
 // Windows：没有“请你退出”的信号，两种信号都是直接结束。since 填起这个进程的时间（毫秒）；
@@ -117,8 +153,7 @@ export function assertTreeControl(): void {
 export function killTree(pid: number | undefined, signal: TreeSignal, since?: number, exitedAt?: number, bornBy?: number): void {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return;
   if (!isWindows) {
-    try { process.kill(-pid, signal); }
-    catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ESRCH') throw e; }
+    killPosixGroup(pid, signal);
     return;
   }
   for (const target of treeOf(processRows(), pid, since, exitedAt, bornBy)) {
