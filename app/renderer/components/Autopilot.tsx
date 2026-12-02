@@ -38,12 +38,15 @@ export function AutopilotStartDialog({ view, pool, project, taskId, close, start
     if (channel) return channel.channel === 'codex' && channel.models.some(m => m.who === who && m.kept);
     return isWho(who) && vendorOf(who) === 'codex';
   };
-  const reviewerPool = pool.filter(p => p.who !== writer && (!leadReview || trusted(p.who)));
+  // 勾了负责人复审、并且后台给了投影时，只认这份受信候选；旧视图没有投影时仍按原来的通道判断。
+  const projected = leadReview ? view.leadChoices?.options : undefined;
+  const reviewerPool = (projected ?? pool.filter(p => !leadReview || trusted(p.who))).filter(p => p.who !== writer);
   const knownNetwork = typeof networkSnapshot === 'boolean';
   const networkChanged = networkSnapshot !== view.settings.networkAllowed;
+  const leadOk = !leadReview || (projected ? projected.some(p => p.who === reviewer) : trusted(reviewer));
   const ready = !!writerRow && !!reviewRow && writer !== reviewer && writerRow.efforts.includes(we as Effort)
     && reviewRow.efforts.includes(re as Effort) && !!policy && permission && network && knownNetwork && !networkChanged
-    && (!wf || writerRow.fast) && (!rf || reviewRow.fast) && (!leadReview || trusted(reviewer));
+    && (!wf || writerRow.fast) && (!rf || reviewRow.fast) && leadOk;
   const send = async () => {
     if (!ready || busy) return;
     setBusy(true); setError('');
@@ -61,7 +64,7 @@ export function AutopilotStartDialog({ view, pool, project, taskId, close, start
     footer={<><span className="faint">所有选项都需明确确认</span><span className="step"><Button size="sm" disabled={busy} onClick={close}>取消</Button>
       <Button size="sm" variant="primary" disabled={!ready || busy} onClick={() => void send()}>{busy ? '正在启动…' : '启动无人看守'}</Button></span></>}>
     <p className="sub">{leadReview
-      ? '执行者按当前执行胶囊工作，由 Codex 负责人复审后验收。返工或拆分会保存增量胶囊并暂停，不会自动提交或继续派发。执行和复审共用总预算。'
+      ? '执行者按当前执行胶囊工作，由负责人复审后验收。返工或拆分会保存增量胶囊并暂停，不会自动提交或继续派发。执行和复审共用总预算。'
       : '执行、诊断和独立审查共用总预算。通过后仍需负责人采用补丁，不自动改主分支或规划文档。'}</p>
     <fieldset disabled={busy} className="settings">
       <p className="crow"><CheckDot label="使用负责人复审流程" checked={leadReview} onChange={value => {
@@ -81,7 +84,7 @@ export function AutopilotStartDialog({ view, pool, project, taskId, close, start
     </fieldset>
     {writer && reviewer === writer && <p role="alert">执行者和审查者必须是不同选手。</p>}
     {pool.length < 2 && <p className="notice notice-warn">请先在设置中启用至少两位可用选手，才能进行独立审查。</p>}
-    {leadReview && !reviewerPool.length && <p role="alert" className="notice notice-warn">当前没有独立且受信的 Codex 负责人，请先在设置中启用；不会自动更换通道。</p>}
+    {leadReview && !reviewerPool.length && <p role="alert" className="notice notice-warn">当前没有独立且受信的 Codex 或 Claude Code 负责人，请先在设置中启用；不会自动更换通道。</p>}
     {error && <p role="alert" className="notice notice-bad">{error}</p>}
     {networkChanged && <p role="alert" className="notice notice-warn">联网设置已经变化，请关闭后重新确认。</p>}
   </Modal>;

@@ -11,7 +11,7 @@ import { paths, safeName } from './paths.ts';
 import { interruption, listJobs } from './job.ts';
 import type { Job, Batch } from './job.ts';
 import { alive, readOptional, hasCode } from './fsx.ts';
-import { workerDisplay as workerDefaults, keptWhos, spec, allowedEfforts, supportsFast, isWho } from './roster.ts';
+import { workerDisplay as workerDefaults, keptWhos, spec, allowedEfforts, supportsFast, isWho, isLeadWho, isKept, modelGone } from './roster.ts';
 import { pendingOwnerSays, readChannel, readTeam, teamsDir } from './team.ts';
 import type { ChannelMessage, Team } from './team.ts';
 import { checkFor, verifyState } from './verify.ts';
@@ -20,12 +20,12 @@ import { stats, typicalFor, typicals } from './stats.ts';
 import { profiles, tagKind } from './profiles.ts';
 import { awakeSeconds } from './duration.ts';
 import { boardQuota, readQuotaCache } from './quota.ts';
-import { readSettings } from './settings.ts';
+import { defaultLeadChoice, readSettings } from './settings.ts';
 import { slimCandidates } from './slim.ts';
 import { dashboard, ranges } from './dashboard.ts';
 import { listChats, readMessages, pendingForLead } from './chat.ts';
 import { teamTasks } from './team-tasks.ts';
-import type { View, ViewJob, ViewTeam, ViewChat, ViewProject } from './view-types.ts';
+import type { View, ViewJob, ViewTeam, ViewChat, ViewProject, ViewLeadChoices } from './view-types.ts';
 import { readTaskPlan } from './task-plan.ts';
 import type { TaskPlan } from './task-plan.ts';
 import { autopilotView } from './autopilot-view.ts';
@@ -40,6 +40,26 @@ function projectConfig(parsed: Record<string, unknown>): ViewProject['config'] {
     setup: list(parsed.setup), verify: list(parsed.verify), denyReadExtra: list(parsed.denyReadExtra),
     rules: text(parsed.rules) ?? null,
   };
+}
+// 设置页和启动弹窗共用：只列现在还能当自动负责人的 Codex / Claude Code，原选择即使失效也照实留下。
+function projectLeadChoices(current: Awaited<ReturnType<typeof readSettings>>, listed: Awaited<ReturnType<typeof listedProviders>>): ViewLeadChoices {
+  const options = keptWhos.flatMap(who => {
+    const policy = current.workers[who];
+    if (!isLeadWho(who) || !listedWho(listed, who) || !isKept(who) || modelGone(who) || !policy?.enabled) return [];
+    const efforts = allowedEfforts(who).filter(effort => policy.efforts.includes(effort));
+    if (!efforts.length) return [];
+    return [{ who, name: spec(who).name, model: spec(who).shown, efforts, fast: supportsFast(who) && policy.fast }];
+  });
+  const choice = defaultLeadChoice(current.defaultLead);
+  if (!choice) return { value: null, warning: null, saved: null, options };
+  const known = isLeadWho(choice.who);
+  const saved = { who: choice.who, effort: choice.effort, name: known ? spec(choice.who).name : choice.who, model: known ? spec(choice.who).shown : choice.who };
+  const value = `${choice.who}:${choice.effort}`;
+  if (!known || !listedWho(listed, choice.who) || !isKept(choice.who)) return { value, warning: 'unavailable', saved, options };
+  if (modelGone(choice.who)) return { value, warning: 'gone', saved, options };
+  const policy = current.workers[choice.who];
+  const ready = !!policy?.enabled && allowedEfforts(choice.who).includes(choice.effort) && policy.efforts.includes(choice.effort);
+  return { value, warning: ready ? null : 'unavailable', saved, options };
 }
 export async function buildView(options: ListedOptions = {}): Promise<View> {
   const settings = await readSettings();
@@ -125,7 +145,7 @@ export async function buildView(options: ListedOptions = {}): Promise<View> {
     }));
   }
   const slimmed = jobs.filter(job => job.slimmed);
-  return { moneyBudget: await (async () => {
+  return { leadChoices: projectLeadChoices(settings, listed), moneyBudget: await (async () => {
     const group = settings.deepseek.budgetGroup ?? 'default';
     return readMoneyStatus(Date.now(), deepseekBudgetForGroup(settings.deepseek, group), group);
   })().catch(() => null), settings: { keepAwake, notifications, storage, limits, workers: policy, networkAllowed: settings.networkAllowed },

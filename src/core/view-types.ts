@@ -110,8 +110,16 @@ export type ViewTeam = {
   // 小队自己的任务看板：交付在最前，其余按编号。
   tasks: TeamTask[];
 };
+// 缺省自动负责人的只读投影。旧视图没有这项时，两个界面沿用原来的名单。
+export type ViewLeadChoices = {
+  value: string | null;
+  warning: null | 'gone' | 'unavailable';
+  saved: null | { who: string; effort: Effort; name: string; model: string };
+  options: { who: string; name: string; model: string; efforts: Effort[]; fast: boolean }[];
+};
 export type View = {
   updated: string;
+  leadChoices?: ViewLeadChoices;
   settings: { keepAwake: boolean; notifications: boolean; storage: Storage; limits: Limits; workers: WorkersPolicy; networkAllowed?: boolean };
   // 自动清理旧日志的账：清过几件、一共腾出多少字节、现在按设置的天数有几件到期待清（清理关着也照算）。
   storage: { slimmedJobs: number; freedBytes: number; due: number };

@@ -6,7 +6,7 @@ import type { Settings, SettingsPatch } from '../shared/ipc.ts';
 import { deepseekEndpoint } from '../../src/core/deepseek-settings.ts';
 import { defaultColumns } from '../shared/ipc.ts';
 import { validateWorkersPatch } from '../../src/core/policy.ts';
-import { isAppearance, isQuotaStop, LIMIT_CAPS, slimDays } from '../../src/core/settings.ts';
+import { defaultLeadPatch, isAppearance, isQuotaStop, LIMIT_CAPS, slimDays } from '../../src/core/settings.ts';
 import type { Appearance, SlimDays } from '../../src/core/settings.ts';
 
 // 归档名单：和核心 settings.ts 同一条线（数组、每个是合法项目名、最多 200 个）。名字规则同登记项目。
@@ -91,6 +91,8 @@ export function settingsPatch(value: unknown): SettingsPatch {
       patch.columns = columns;
     } else if (key === 'archivedProjects') {
       patch.archivedProjects = archivedProjects(v);
+    } else if (key === 'defaultLead') {
+      patch.defaultLead = defaultLeadPatch(v);
     } else throw new Error('包含不认识的设置。');
   }
   return patch;

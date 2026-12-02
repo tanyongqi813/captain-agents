@@ -20,6 +20,7 @@ test('真实窗口：显式负责人流程保存新协议记录，浅深窄截�
   await c.git(['add', '.']); await c.git(['commit', '-m', 'offline desktop lead fixture']);
   const added = await c.add(); assert.equal(added.code, 0, added.stderr);
   const before = await c.git(['rev-parse', 'HEAD']);
+  await writeFile(join(c.home, 'config.json'), JSON.stringify({ defaultLead: 'codex-luna:high' }));
   const env = Object.fromEntries(Object.entries(c.env).filter((pair): pair is [string, string] => typeof pair[1] === 'string'));
   delete env.ELECTRON_RUN_AS_NODE; delete env.ELECTRON_RENDERER_URL;
   const app = await _electron.launch({ args: [resolve('out/main/index.js')], env: {
@@ -27,6 +28,23 @@ test('真实窗口：显式负责人流程保存新协议记录，浅深窄截�
   } });
   try {
     const page = await app.firstWindow();
+    await page.getByRole('button', { name: '设置', exact: true }).click();
+    const settings = page.getByRole('dialog', { name: '设置', exact: true });
+    await settings.getByRole('tab', { name: '选手与模型', exact: true }).click();
+    const lead = settings.getByRole('combobox', { name: '缺省自动负责人', exact: true });
+    await lead.waitFor();
+    assert.equal(await lead.inputValue(), 'codex-luna:high');
+    assert.match(await lead.locator('option:checked').textContent() ?? '', /GPT-6 Luna · 高档/);
+    await mkdir(resolve('output/playwright'), { recursive: true });
+    for (const variant of [{ name: 'light', width: 1280, scheme: 'light' }, { name: 'dark', width: 1280, scheme: 'dark' }, { name: 'narrow', width: 900, scheme: 'light' }] as const) {
+      await page.setViewportSize({ width: variant.width, height: 900 });
+      await page.emulateMedia({ colorScheme: variant.scheme });
+      await page.screenshot({ animations: 'disabled', path: resolve(`output/playwright/default-lead-${variant.name}.png`) });
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.emulateMedia({ colorScheme: 'light' });
+    await settings.getByRole('button', { name: '关闭', exact: true }).click();
+    await settings.waitFor({ state: 'detached' });
     await page.getByRole('tab', { name: '规划', exact: true }).click();
     await page.getByRole('button', { name: /TASK-001 负责人窗口验收/ }).click();
     await page.getByRole('button', { name: '无人看守', exact: true }).click();

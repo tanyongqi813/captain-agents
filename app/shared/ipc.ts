@@ -71,7 +71,7 @@ export type ProjectUpdateInput = { label?: string; worktreeRoot?: string; setup?
 // 规则文件选择：展示路径给主人看，真实路径只凭一次性令牌在登记时换回。
 export type ProjectFileChoice = { selectionId: string; path: string };
 export const defaultColumns = { running: '#2f6bd8', attention: '#64748b', done: '#2c8a55' };
-export type Settings = { keepAwake: boolean; notifications: boolean; appearance: Appearance; storage: Storage; limits: Limits; columns?: Record<string, string>; openAtLogin: boolean; workers: WorkersPolicy; networkAllowed: boolean; deepseek?: DeepseekEndpoint };
+export type Settings = { keepAwake: boolean; notifications: boolean; appearance: Appearance; storage: Storage; limits: Limits; columns?: Record<string, string>; openAtLogin: boolean; workers: WorkersPolicy; networkAllowed: boolean; deepseek?: DeepseekEndpoint; defaultLead?: string | null };
 // archivedProjects：整份归档名单替换。界面从 View.projects[].archived 算出名单再交过来，不从设置里读这份名单。
 // 联网的两项不走补丁，只能用下面专门的两个函数。
 export type SettingsPatch = Partial<Omit<Settings, 'workers' | 'networkAllowed'>> & { workers?: WorkersPolicy; archivedProjects?: string[] };

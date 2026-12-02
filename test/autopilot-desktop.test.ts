@@ -246,3 +246,120 @@ test('队列同意：历史/字节/链接边界拒绝且不删除，冷并发只
   await assert.rejects(bridge.read([]), /文件无效/); await assert.rejects(bridge.revoke([record.id]), /文件无效/);
   assert.equal(await readFile(outside, 'utf8'), full); assert.equal((await listAutopilots()).runs.length, 0);
 });
+
+async function cacheCodex(home: string, models: string[], error?: string) {
+  const at = new Date().toISOString();
+  await mkdir(join(home, 'cache'), { recursive: true });
+  await writeFile(join(home, 'cache', 'models.json'), JSON.stringify({ at, channels: { codex: {
+    at, ...(error === undefined ? {} : { error }),
+    models: models.map(model => ({ model, shown: model, efforts: ['medium', 'high', 'xhigh'], fast: false })),
+  } } }));
+}
+
+test('缺省自动负责人：保存、清空、冷读、拒绝、目录和平台都不改坏原值', async t => {
+  const c = await world(t);
+  const { settingsActions, settingsPatch } = await import('../app/main/actions.ts');
+  const { readSettings, writeSettings, keepModels } = await import('../src/core/settings.ts');
+  const { spec } = await import('../src/core/roster.ts');
+  const { exec } = await import('./helpers.ts');
+  const { rm } = await import('node:fs/promises');
+  const file = join(c.home, 'config.json');
+  const fresh = await buildView();
+  assert.equal(fresh.leadChoices!.value, 'codex-6-2-sol:high');
+  assert.equal(fresh.leadChoices!.warning, 'unavailable');
+  assert.equal(fresh.leadChoices!.saved?.model, 'codex-6-2-sol');
+  assert.ok(fresh.leadChoices!.options.some(option => option.who === 'codex' && option.efforts.includes('high')));
+  assert.ok(!fresh.leadChoices!.options.some(option => option.who === 'grok' || option.who.startsWith('cursor') || option.who.startsWith('deepseek') || option.who === 'kimi' || option.who === 'codex-6-2-sol'));
+  let refreshed = 0;
+  const actions = settingsActions({ readSettings, writeSettings, setNetworkAllowed: async () => {}, getLogin: () => false, setLogin() {} }, async () => { refreshed++; });
+  for (const patch of [{ defaultLead: 'deepseek:high' }, { defaultLead: 'codex-luna:max' }, { defaultLead: 'codex-luna:high:fast' }, { defaultLead: { who: 'codex-luna' } }, { defaultLead: 'codex-luna:high', extra: 1 }]) {
+    assert.throws(() => settingsPatch(patch));
+    await assert.rejects(actions.set([patch]));
+  }
+  await assert.rejects(readFile(file, 'utf8'), { code: 'ENOENT' });
+  assert.equal((await actions.set([{ defaultLead: 'codex-luna:high' }])).defaultLead, 'codex-luna:high');
+  assert.equal(refreshed, 1);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).defaultLead, 'codex-luna:high');
+  const readCode = `import{readSettings}from ${JSON.stringify(new URL('../src/core/settings.ts', import.meta.url).href)};process.stdout.write(String((await readSettings()).defaultLead));`;
+  const cold = await exec(process.execPath, ['--input-type=module', '-e', readCode], c.repo, c.env);
+  assert.equal(cold.code, 0, cold.stderr); assert.equal(cold.stdout, 'codex-luna:high');
+  assert.equal((await actions.set([{ defaultLead: null }])).defaultLead, null);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).defaultLead, null);
+  const cleared = await exec(process.execPath, ['--input-type=module', '-e', readCode], c.repo, c.env);
+  assert.equal(cleared.stdout, 'null');
+  await actions.set([{ defaultLead: 'codex-luna:high' }]);
+
+  await cacheCodex(c.home, [spec('codex').model, spec('codex-luna').model], '离线查询失败');
+  const erred = await buildView();
+  assert.equal(erred.leadChoices!.warning, null);
+  assert.equal(erred.leadChoices!.value, 'codex-luna:high');
+  assert.ok(erred.leadChoices!.options.some(option => option.who === 'codex-luna'));
+  await cacheCodex(c.home, [spec('codex').model]);
+  const gone = await buildView();
+  assert.equal(gone.leadChoices!.warning, 'gone');
+  assert.equal(gone.leadChoices!.saved?.model, spec('codex-luna').shown);
+  assert.equal(gone.leadChoices!.value, 'codex-luna:high');
+  assert.ok(!gone.leadChoices!.options.some(option => option.who === 'codex-luna'));
+  const goneBytes = await readFile(file, 'utf8');
+  await assert.rejects(actions.set([{ defaultLead: 'codex-luna:high' }]));
+  assert.equal(await readFile(file, 'utf8'), goneBytes);
+
+  await rm(join(c.home, 'cache', 'models.json'));
+  await writeSettings({ workers: { 'codex-luna': { enabled: false, efforts: ['high'], fast: false } } });
+  assert.equal((await buildView()).leadChoices!.warning, 'unavailable');
+  assert.equal((await readSettings()).defaultLead, 'codex-luna:high');
+  await writeSettings({ workers: { 'codex-luna': { enabled: true, efforts: ['medium'], fast: false } } });
+  assert.equal((await buildView()).leadChoices!.warning, 'unavailable');
+  const effortBytes = await readFile(file, 'utf8');
+  await assert.rejects(writeSettings({ defaultLead: 'codex-luna:high' }));
+  assert.equal(await readFile(file, 'utf8'), effortBytes);
+  await writeSettings({ workers: { 'codex-luna': { enabled: true, efforts: ['medium', 'high', 'xhigh'], fast: false } } });
+  await keepModels('codex', [spec('codex').model]);
+  const dropped = await buildView();
+  assert.equal(dropped.leadChoices!.warning, 'unavailable');
+  assert.equal(dropped.leadChoices!.value, 'codex-luna:high');
+  assert.ok(!dropped.leadChoices!.options.some(option => option.who === 'codex-luna'));
+  assert.equal((await readSettings()).defaultLead, 'codex-luna:high');
+
+  await writeSettings({ workers: { 'claude-opus': { enabled: true, efforts: ['high'], fast: false } }, defaultLead: 'claude-opus:high' });
+  const mac = await buildView({ windows: false, found: async () => true });
+  assert.ok(mac.leadChoices!.options.some(option => option.who === 'claude-opus'));
+  const windows = await buildView({ windows: true, found: async () => true });
+  assert.ok(!windows.leadChoices!.options.some(option => option.who.startsWith('claude')));
+  assert.ok(windows.leadChoices!.options.some(option => option.who === 'codex'));
+  assert.equal(windows.leadChoices!.warning, 'unavailable');
+  assert.equal(windows.leadChoices!.value, 'claude-opus:high');
+  const missing = await buildView({ windows: false, found: async () => false });
+  assert.equal(missing.leadChoices!.options.length, 0);
+  assert.equal(missing.leadChoices!.warning, 'unavailable');
+  const beforeBlock = await readFile(file, 'utf8');
+  const blocked = { ...c.env, PATH: '', XAGENTS_CODEX: join(c.temp, 'missing-codex'), XAGENTS_CLAUDE: join(c.temp, 'missing-claude'), XAGENTS_KIMI: join(c.temp, 'missing-kimi') };
+  delete blocked.XAGENTS_FAKE_WORKER;
+  const denyCode = `import{writeSettings}from ${JSON.stringify(new URL('../src/core/settings.ts', import.meta.url).href)};try{await writeSettings({defaultLead:'codex:medium'});process.stdout.write('wrote')}catch(e){process.stdout.write(e instanceof Error?e.message:'fail')}`;
+  const denied = await exec(process.execPath, ['--input-type=module', '-e', denyCode], c.repo, blocked);
+  assert.equal(denied.code, 0, denied.stderr);
+  assert.match(denied.stdout, /没找到|暂时不能派/);
+  assert.equal(await readFile(file, 'utf8'), beforeBlock);
+  await writeFile(file, JSON.stringify({ defaultLead: null }));
+  await readSettings();
+});
+
+test('桌面显式启动接受 Claude Code，候选失效不建记录，已运行负责人不随缺省改动', async t => {
+  const c = await world(t);
+  const { spec } = await import('../src/core/roster.ts');
+  const { readSettings, writeSettings } = await import('../src/core/settings.ts');
+  const { rm } = await import('node:fs/promises');
+  await cacheCodex(c.home, [spec('codex').model]);
+  const bridge = autopilotActions(async () => {}, { start: options => startAutopilot(options, { launch: async () => {} }), stop: async () => ({} as AutopilotRun) });
+  await assert.rejects(bridge.start([{ ...input, leadReview: true }]));
+  assert.equal((await listAutopilots()).runs.length, 0);
+  await rm(join(c.home, 'cache', 'models.json'));
+  await writeSettings({ workers: { 'claude-opus': { enabled: true, efforts: ['high'], fast: false } } });
+  const id = await bridge.start([{ ...input, reviewer: 'claude-opus:high', leadReview: true }]);
+  const authority = () => listAutopilots().then(list => list.runs.find(run => run.id === id)!.flow?.lead?.authority);
+  assert.equal(await authority(), 'claude-opus:high');
+  await writeSettings({ defaultLead: 'codex:medium' });
+  assert.equal(await authority(), 'claude-opus:high');
+  assert.equal((await listAutopilots()).runs.length, 1);
+  await readSettings();
+});

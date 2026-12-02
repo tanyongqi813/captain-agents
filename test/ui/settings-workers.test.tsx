@@ -206,3 +206,59 @@ test('别项保存失败，原因写在最上面（各页都看得到），不�
   fireEvent.click(screen.getByRole('tab', { name: '选手与模型' }));
   expect(screen.getAllByRole('alert')).toHaveLength(1);   // 换到选手页，同一条提示仍在页面最上面
 });
+
+const leadView = (lead: NonNullable<ReturnType<typeof fixtureView>['leadChoices']>) => ({ ...fixtureView(), leadChoices: lead });
+const luna = { who: 'codex-luna', effort: 'high' as const, name: 'Codex · Luna', model: 'GPT-6 Luna' };
+const leadOptions = [
+  { who: 'codex', name: 'Codex', model: 'GPT-6 Astra', efforts: ['high' as const], fast: false },
+  { who: 'claude-opus', name: 'Claude Code · Opus', model: 'Claude Opus 5.5', efforts: ['medium' as const, 'high' as const], fast: false },
+];
+
+test('旧视图没有缺省负责人投影时，选手页不另画这一行', async () => {
+  setup(); await ready();
+  expect(screen.queryByRole('combobox', { name: '缺省自动负责人' })).toBeNull();
+});
+
+test('缺省自动负责人可选已核对的型号和强度，保存与清空走原设置桥', async () => {
+  const view = leadView({ value: null, warning: null, saved: null, options: leadOptions });
+  const { setSettings } = setup({ view }); await ready();
+  const select = screen.getByRole('combobox', { name: '缺省自动负责人' }) as HTMLSelectElement;
+  expect(select.value).toBe('');
+  expect([...select.options].map(option => option.textContent)).toEqual(['未设置', 'GPT-6 Astra · 高档', 'Claude Opus 5.5 · 中档', 'Claude Opus 5.5 · 高档']);
+  fireEvent.change(select, { target: { value: 'claude-opus:medium' } });
+  await waitFor(() => expect(setSettings).toHaveBeenLastCalledWith({ defaultLead: 'claude-opus:medium' }));
+  expect(select.value).toBe('claude-opus:medium');
+  fireEvent.change(select, { target: { value: '' } });
+  await waitFor(() => expect(setSettings).toHaveBeenLastCalledWith({ defaultLead: null }));
+  expect(select.value).toBe('');
+});
+
+test('下架和不可用都保留原型号与强度；刷新视图后警告跟着变', async () => {
+  const saved = { value: 'codex-luna:high', warning: null, saved: luna, options: [...leadOptions, { who: 'codex-luna', name: luna.name, model: luna.model, efforts: ['high' as const], fast: false }] };
+  window.xa = fixtureBridge();
+  const component = render(<Settings close={() => {}} view={leadView(saved)} />);
+  await ready();
+  expect(screen.queryByText('已下架，请重选')).toBeNull();
+  expect(screen.queryByText('已不可用，请重选')).toBeNull();
+  component.rerender(<Settings close={() => {}} view={leadView({ ...saved, warning: 'gone', options: leadOptions })} />);
+  expect(screen.getByText('已下架，请重选').className).toContain('chip-warn');
+  const gone = screen.getByRole('combobox', { name: '缺省自动负责人' }) as HTMLSelectElement;
+  expect(gone.value).toBe('codex-luna:high');
+  expect([...gone.options].some(option => option.textContent === 'GPT-6 Luna · 高档')).toBe(true);
+  expect([...gone.options].some(option => option.value === 'claude-opus:high')).toBe(true);
+  expect([...gone.options].filter(option => option.value === 'codex-luna:high')).toHaveLength(1);
+  component.rerender(<Settings close={() => {}} view={leadView({ ...saved, warning: 'unavailable', options: leadOptions })} />);
+  expect(screen.queryByText('已下架，请重选')).toBeNull();
+  expect(screen.getByText('已不可用，请重选').className).toContain('chip-warn');
+  expect((screen.getByRole('combobox', { name: '缺省自动负责人' }) as HTMLSelectElement).value).toBe('codex-luna:high');
+});
+
+test('缺省自动负责人保存失败时退回上次的选择，并在页面上写明原因', async () => {
+  const saved = { value: 'codex-luna:high', warning: null, saved: luna, options: [...leadOptions, { who: 'codex-luna', name: luna.name, model: luna.model, efforts: ['high' as const], fast: false }] };
+  const { setSettings } = setup({ view: leadView(saved), reject: '强度不可用。' });
+  await ready();
+  fireEvent.change(screen.getByRole('combobox', { name: '缺省自动负责人' }), { target: { value: 'codex:high' } });
+  expect((await screen.findByRole('alert')).textContent).toBe('保存失败：强度不可用。');
+  await waitFor(() => expect((screen.getByRole('combobox', { name: '缺省自动负责人' }) as HTMLSelectElement).value).toBe('codex-luna:high'));
+  expect(setSettings).toHaveBeenCalledWith({ defaultLead: 'codex:high' });
+});

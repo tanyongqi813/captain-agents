@@ -8,7 +8,8 @@ import { IntroPane } from './IntroPane.tsx';
 import { ProjectSettings } from './ProjectSettings.tsx';
 import { defaultColumns } from '../../shared/ipc.ts';
 import type { Settings as Values, SettingsPatch } from '../../shared/ipc.ts';
-import { Button, ColorField, Modal, Segmented, Select, SettingGroup, SettingRow, SideNavLayout, Switch } from '../ui/index.ts';
+import { effortNames } from '../../../src/core/policy.ts';
+import { Button, Chip, ColorField, Modal, Segmented, Select, SettingGroup, SettingRow, SideNavLayout, Switch } from '../ui/index.ts';
 import { TRAY } from '../ui/platform.ts';
 import { policyOf, WorkerSettings } from './WorkerSettings.tsx';
 import { CliSettings, IsolationSettings, PlaceSettings, UpdateSettings } from './Update.tsx';
@@ -28,8 +29,15 @@ const rememberPage = (id: string) => { try { window.localStorage.setItem(PAGE_KE
 const APPEARANCES: { id: Values['appearance']; label: string }[] = [{ id: 'system', label: '跟随系统' }, { id: 'light', label: '浅色' }, { id: 'dark', label: '深色' }];
 
 // view 里有“选手名单”和展示信息（看板数据），有了才显示“选手与模型”页；设置本身仍单独读、单独存。
-export function Settings({ close, view, notify }: { close(): void; view?: Pick<View, 'roster' | 'workers' | 'quota' | 'storage' | 'projects' | 'models' | 'unlisted'> & Partial<Pick<View, 'selfcheck'>>; notify?(text: string): void }) {
+export function Settings({ close, view, notify }: { close(): void; view?: Pick<View, 'roster' | 'workers' | 'quota' | 'storage' | 'projects' | 'models' | 'unlisted' | 'leadChoices'> & Partial<Pick<View, 'selfcheck'>>; notify?(text: string): void }) {
   const [values, setValues] = useState<Values | null>(null), [error, setError] = useState(''), [workersError, setWorkersError] = useState('');
+  const [leadPick, setLeadPick] = useState<string | null>(null);
+  const lead = view?.leadChoices, remoteLead = lead?.value ?? '';
+  const leadPending = leadPick !== null && leadPick !== remoteLead, leadShown = leadPick ?? remoteLead, leadWarning = leadPending ? null : lead?.warning ?? null;
+  const leadItems = lead ? [{ id: '', label: '未设置' }, ...(lead.saved && lead.warning && !lead.options.some(option => option.who === lead.saved!.who && option.efforts.includes(lead.saved!.effort))
+    ? [{ id: `${lead.saved.who}:${lead.saved.effort}`, label: `${lead.saved.model} · ${effortNames[lead.saved.effort]}` }] : []),
+  ...lead.options.flatMap(option => option.efforts.map(effort => ({ id: `${option.who}:${effort}`, label: `${option.model} · ${effortNames[effort]}` })))] : [];
+  useEffect(() => { setLeadPick(null); }, [remoteLead, lead?.warning]);
   const latest = useRef<Values | null>(null), saved = useRef<Values | null>(null), queued = useRef<SettingsPatch | null>(null);
   const saving = useRef<Promise<boolean> | null>(null), mounted = useRef(true), [remembered, setRemembered] = useState(readPage);
   const show = (next: Values | null) => { latest.current = next; if (mounted.current) setValues(next); };
@@ -86,6 +94,7 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
   // 存储：总是带完整的两个字段（开关和天数），以界面上最新的值为底。
   const storage = (change: Partial<Values['storage']>) => { if (latest.current) void save({ storage: { ...latest.current.storage, ...change } }); };
   const limits = (change: Partial<Values['limits']>) => { if (latest.current) void save({ limits: { ...latest.current.limits, ...change } }); };
+  const chooseLead = (id: string) => { setLeadPick(id); void save({ defaultLead: id || null }).then(ok => { if (!ok) setLeadPick(null); }); };
   // 联网只走专用入口；保存中锁住开关，防止前后两次请求颠倒。
   const [networkSaving, setNetworkSaving] = useState(false);
   const allowNetwork = async (on: boolean) => {
@@ -130,6 +139,11 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
             <SettingRow title="额度停派线" note={values.limits.quotaStop === null ? '不按用量停派；额度用尽的那家仍然派不出去' : '某家用到这里就不再派给它'}><Select label="额度停派线" items={STOP_CHOICES.map(n => ({ id: String(n), label: n === null ? '不设限' : n + '%' }))} value={String(values.limits.quotaStop)}
               onChange={id => { const stop = STOP_CHOICES.find(n => String(n) === id); if (stop !== undefined) limits({ quotaStop: stop }); }} /></SettingRow>
           </SettingGroup>
+          {lead && <SettingGroup><SettingRow title="缺省自动负责人" note="之后没明确指定负责人的命令行启动会用这一位。">
+            {leadWarning === 'gone' && <Chip tone="warn">已下架，请重选</Chip>}
+            {leadWarning === 'unavailable' && <Chip tone="warn">已不可用，请重选</Chip>}
+            <Select label="缺省自动负责人" value={leadShown} items={leadItems} onChange={chooseLead} />
+          </SettingRow></SettingGroup>}
           <WorkerSettings view={view} values={values.workers} deepseek={values.deepseek} error={workersError} change={worker}
             configureDeepseek={async (deepseek, key) => {
               if (!await save({ deepseek })) return false;

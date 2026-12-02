@@ -197,6 +197,35 @@ test('看板展示整台自治求助，不把共享节点当成等待单独采�
   expect(within(screen.getByRole('tablist', { name: '页面' })).getByRole('tab', { name: /规划/ }).getAttribute('aria-selected')).toBe('true');
 });
 
+test('勾选负责人复审后只用后台受信候选，可显式启动 Claude Code；候选失效则不能启动', async () => {
+  const start = vi.fn(async () => '1019-1200-auto'); window.xa = fixtureBridge({ autopilotStart: start });
+  const view = fixtureView();
+  view.leadChoices = { value: null, warning: null, saved: null, options: [
+    { who: 'codex-luna', name: 'Luna', model: '模型乙', efforts: ['high'], fast: false },
+    { who: 'claude-opus', name: 'Claude Code · Opus', model: 'Opus', efforts: ['high'], fast: false },
+  ] };
+  const mixed = [...pool, { who: 'deepseek', name: 'DeepSeek', model: '测试模型', efforts: ['high' as const], fast: false },
+    { who: 'claude-opus', name: 'Claude Code · Opus', model: 'Opus', efforts: ['high' as const], fast: false }];
+  const component = render(<AutopilotStartDialog view={view} pool={mixed} project="demo" taskId="TASK-001" close={() => {}} started={() => {}} />);
+  expect(within(screen.getByRole('combobox', { name: '独立审查者' })).getByRole('option', { name: /DeepSeek/ })).toBeTruthy();
+  fireEvent.click(screen.getByRole('checkbox', { name: '使用负责人复审流程' }));
+  const reviewer = screen.getByRole('combobox', { name: '独立审查者' });
+  expect(within(reviewer).queryByRole('option', { name: /DeepSeek/ })).toBeNull();
+  expect(within(reviewer).getByRole('option', { name: /Claude Code/ })).toBeTruthy();
+  fill();
+  fireEvent.change(reviewer, { target: { value: 'claude-opus' } });
+  fireEvent.change(screen.getByRole('combobox', { name: '审查强度' }), { target: { value: 'high' } });
+  fireEvent.click(screen.getByRole('button', { name: '启动无人看守' }));
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+  expect(start.mock.calls[0]).toEqual([expect.objectContaining({ writer: 'codex:high', reviewer: 'claude-opus:high', leadReview: true })]);
+  component.rerender(<AutopilotStartDialog view={{ ...view, leadChoices: { ...view.leadChoices!, options: view.leadChoices!.options.filter(option => option.who !== 'claude-opus') } }} pool={mixed} project="demo" taskId="TASK-001" close={() => {}} started={() => {}} />);
+  expect((screen.getByRole('button', { name: '启动无人看守' }) as HTMLButtonElement).disabled).toBe(true);
+  component.rerender(<AutopilotStartDialog view={{ ...view, leadChoices: { ...view.leadChoices!, options: [] } }} pool={mixed} project="demo" taskId="TASK-001" close={() => {}} started={() => {}} />);
+  expect(screen.getByRole('alert').textContent).toContain('没有独立且受信');
+  fireEvent.click(screen.getByRole('checkbox', { name: '使用负责人复审流程' }));
+  expect(within(screen.getByRole('combobox', { name: '独立审查者' })).getByRole('option', { name: /DeepSeek/ })).toBeTruthy();
+});
+
 test.each(['头部', '底部'])('从看板打开的自治详情用%s关闭后不会在重进规划页时复活', async place => {
   const view = fixtureView(); view.autopilots = [run({ state: 'needs_owner', active: false, reason: '请主人处理。' })];
   view.projects = [{ name: 'demo', label: '示例', repo: '/repo', archived: false, config: null }];
