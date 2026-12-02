@@ -10,7 +10,7 @@ import { dispatch } from './dispatch.ts';
 import { writeAtomic } from './fsx.ts';
 import { readyTask } from './plan-dispatch.ts';
 import { findProject } from './project.ts';
-import { readJob, updateJob, leftBy } from './job.ts';
+import { readCursorStallRecord, readJob, reconcile, updateJob, leftBy } from './job.ts';
 import { stillRunning } from './platform.ts';
 import { jobDir } from './paths.ts';
 import { parseReview } from './team.ts';
@@ -24,7 +24,9 @@ import { parseLeadReview } from './lead-review.ts';
 import { selection } from './workers.ts';
 import { readSettings } from './settings.ts';
 import { checkChoice } from './policy.ts';
+import { belongsToAction, cursorTrialLostNote } from './autopilot-engine-evidence.ts';
 
+type ReviewResult = { running: true } | { running: false; report: string; failed?: boolean; note?: string };
 export type FlowDeps = {
   splitExecution?: SplitExecutionService;
   splitJoin?: { startReview: (run: AutopilotRun, action: AutopilotAction, packet: string) => Promise<string[]> };
@@ -34,7 +36,7 @@ export type FlowDeps = {
   prepare?: typeof prepareAutopilotWorktree;
   capture?: typeof captureAutopilotPatch;
   startReview?: (run: AutopilotRun, action: AutopilotAction) => Promise<string[]>;
-  review?: (jobs: string[]) => Promise<{ running: true } | { running: false; report: string; failed?: boolean }>;
+  review?: (jobs: string[]) => Promise<ReviewResult>;
   verify?: (run: AutopilotRun) => Promise<Verification>;
 };
 export type FlowRunner = {
@@ -75,23 +77,32 @@ export async function startFlowWriter(run: AutopilotRun, action: AutopilotAction
   if (isEndedState(current.state) || dispatchBudget(current)) throw new Error('准备副本后执行预算已到线。');
   return dispatchFlow(current, action, false);
 }
-async function reviewByJobs(jobs: string[], run: AutopilotRun, action: AutopilotAction) {
+async function reviewByJobs(jobs: string[], run: AutopilotRun, action: AutopilotAction): Promise<ReviewResult> {
   let report = '';
-  if (run.flow?.lead && jobs.length !== 1) return { running: false as const, failed: true, report: '' };
+  if (run.flow?.lead && jobs.length !== 1) return { running: false, failed: true, report: '' };
   for (const id of jobs) {
-    const job = await readJob(id);
+    let job = await readJob(id);
     if (run.flow?.lead) {
       const who = selection(run.flow.lead.authority);
       if (job.autopilot?.run !== run.id || job.autopilot.token !== action.token || job.who !== who.who
-        || job.effort !== who.effort || !!job.fast !== !!who.fast) return { running: false as const, failed: true, report: '' };
+        || job.effort !== who.effort || !!job.fast !== !!who.fast) return { running: false, failed: true, report: '' };
     }
-    if (job.state === 'running' || job.state === 'queued') return { running: true as const };
-    if (job.state !== 'done' || job.mode !== 'read-only' || job.autopilotRole !== 'reviewer') return { running: false as const, failed: true, report: '' };
+    if (readCursorStallRecord(job).stop) {
+      const who = selection(run.flow!.reviewer);
+      if (!belongsToAction(job, id, run, action) || job.autopilotRole !== 'reviewer' || job.mode !== 'read-only'
+        || job.who !== who.who || job.effort !== who.effort || !!job.fast !== !!who.fast)
+        return { running: false, failed: true, report: '' };
+      job = await reconcile(job, { cursorTrialOnly: true });
+      const note = cursorTrialLostNote(job);
+      if (note) return { running: false, failed: true, report: '', note };
+    }
+    if (job.state === 'running' || job.state === 'queued') return { running: true };
+    if (job.state !== 'done' || job.mode !== 'read-only' || job.autopilotRole !== 'reviewer') return { running: false, failed: true, report: '' };
     const file = join(jobDir(id), 'report.md'), info = await lstat(file);
     if (!info.isFile() || info.isSymbolicLink() || info.size > 131_072) throw new Error('审查报告缺失或超过协议上限。');
     report += await readFile(file, 'utf8');
   }
-  return { running: false as const, report };
+  return { running: false, report };
 }
 const fail = async (id: string, note: string) => {
   await updateAutopilot(id, run => { if (!isEndedState(run.state)) advance(run, { kind: 'owner', code: 'owner_requested', note: redactText(note, 200) }); });
@@ -160,7 +171,10 @@ export async function stepFlowReview(id: string, runner: FlowRunner, deps: FlowD
       entry.jobs = jobs!;
       if (usage && !entry.usage) { entry.usage = usage; addUsage(current, usage); }
     });
-    if (result.failed) { for (const job of jobs) await runner.stopJob(job).catch(() => {}); return fail(id, '独立审查失败，未接受候选补丁。'); }
+    if (result.failed) {
+      for (const job of jobs) await runner.stopJob(job).catch(() => {});
+      return fail(id, result.note ?? '独立审查失败，未接受候选补丁。');
+    }
     if (run.flow?.lead) {
       if(deps.splitExecution){const parsed=parseLeadReview(result.report,{candidate:run.flow.candidate!.hash,capsule:currentLeadCapsule(run.flow.lead).fingerprint});
         if(parsed.ok&&parsed.reply.action==='split')return beginSplitExecution(run,action,result.report,jobs,deps.splitExecution);}
@@ -284,7 +298,7 @@ async function stepSplitJoinReview(run: AutopilotRun, action: AutopilotAction, r
       await updateAutopilot(run.id,r=>{if(r.action?.token!==action.token)throw new Error('汇合动作变化');r.action.jobs=jobs!;const e=r.flow!.reviews.at(-1)!;e.jobs=jobs!;e.splitJoin!.stage='started';});
       return 'acted';
     }
-    const result=await reviewByJobs(jobs,run,action);if(result.running)return 'waiting';if(result.failed)return fail(run.id,'独立汇合审查任务失败。');
+    const result=await reviewByJobs(jobs,run,action);if(result.running)return 'waiting';if(result.failed)return fail(run.id,result.note??'独立汇合审查任务失败。');
     const parsed=parseLeadReview(result.report,packet.binding);
     const capture=deps.capture??captureAutopilotPatch;
     if(await capture(run,'writer')!==packet.binding.candidate||await capture(run,'reviewer')!==packet.binding.candidate)throw new Error('汇合成果变化');

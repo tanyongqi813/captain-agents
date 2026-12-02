@@ -10,7 +10,7 @@ import { currentLeadCapsule } from './lead-runtime.ts';
 import type { LeadCapsuleInput, LeadChildTaskProposal, LeadCapsuleCompilation, OfflinePublication } from './lead-capsule.ts';
 import { buildLeadReviewPacket, parseLeadReview } from './lead-review.ts';
 import { claimSplitChild, readSplitProjectClaim, completeSplitChild, correctSplitChild } from './planning-transaction.ts';
-import { readJob, listJobs, leftBy } from './job.ts';
+import { readJob, listJobs, leftBy, reconcile } from './job.ts';
 import type { Job } from './job.ts';
 import { jobDir } from './paths.ts';
 import { selection } from './workers.ts';
@@ -23,6 +23,7 @@ import { hasCode, withLock, writeAtomic } from './fsx.ts';
 import { assertAutopilotWorktree, captureAutopilotPatch, readAutopilotPatch, saveAutopilotPatch, patchHash } from './autopilot-worktree.ts';
 import { verifyCommands } from './verify.ts';
 import { prepareSplitExecutionJoin } from './split-join.ts';
+import { cursorTrialLostNote } from './autopilot-engine-evidence.ts';
 
 export type SplitOperation = { token: string; at: string; seed: string; worktree:string; branch:string; stage: 'reserved'|'preparing'|'prepared'|'starting'|'started'|'done'; job?: string; usage?: {read:number;cached:number;out:number} };
 export type SplitChild = { taskId:string; node:string; dependsOn:string[]; spec:string; cap:DispatchCapsule; files:string[];
@@ -114,6 +115,11 @@ async function assertTarget(run:AutopilotRun,c:SplitChild,role:'writer'|'reviewe
   if((await git(target.worktree,['rev-parse','HEAD'])).trim()!==run.base||(await git(target.worktree,['symbolic-ref','--short','HEAD'])).trim()!==target.branch)throw bad();
   const entries=(await git(run.repo,['worktree','list','--porcelain','-z'])).split('\0');if(!entries.some(x=>x.startsWith('worktree ')&&samePath(x.slice(9),target.worktree)))throw bad();return target;
 }
+const copyNote='子任务恢复副本无法核对，保留现场，未重新启动。';
+const copyMiss=(e:unknown)=>e instanceof Error&&(e.message===bad().message||hasCode(e,'ENOENT')||e.message.startsWith('Git 操作失败'));
+async function recoveryTarget(run:AutopilotRun,c:SplitChild,role:'writer'|'reviewer'){
+  try{return await assertTarget(run,c,role);}catch(e){if(copyMiss(e))return null;throw e;}
+}
 export async function assertSplitWorktree(run:AutopilotRun,token:string,role:'writer'|'reviewer',who:string[],ro:boolean,project:string,base:string,network:boolean){
   const row=splitOperations(run).find(x=>x.op.token===token);if(!row||row.role!==role||row.op.stage!=='starting'||run.splitExecution!.phase!=='children'
     ||run.project!==project||run.base!==base||network||run.network||who.length!==1||who[0]!==run.splitExecution![role]||ro!==(role==='reviewer'))throw bad();
@@ -140,8 +146,8 @@ async function owned(run:AutopilotRun,c:SplitChild,role:'writer'|'reviewer',op:S
     ||j.mode!==(role==='writer'?'workspace-write':'read-only')||j.who!==who.who||j.effort!==who.effort||!!j.fast!==!!who.fast)throw bad();return j;
 }
 async function found(run:AutopilotRun,c:SplitChild,role:'writer'|'reviewer',op:SplitOperation){
-  const matches=(await listJobs(true)).filter(j=>j.autopilot?.run===run.id&&j.autopilot.token===op.token);
-  if(matches.length>1)throw bad();return matches[0]?owned(run,c,role,op,matches[0].id):null;
+  const matches=(await listJobs()).filter(j=>j.autopilot?.run===run.id&&j.autopilot.token===op.token);
+  if(matches.length>1)throw bad();return matches[0]?reconcile(await owned(run,c,role,op,matches[0].id)):null;
 }
 async function report(j:Job){const path=join(jobDir(j.id),'report.md'),s=await lstat(path);if(!s.isFile()||s.isSymbolicLink()||s.size>131072)throw bad();return readFile(path,'utf8');}
 async function names(target:{worktree:string;base:string}){return [...new Set([...(await git(target.worktree,['diff','--no-renames','--name-only','-z',target.base,'--'])).split('\0'),...(await git(target.worktree,['ls-files','--others','--exclude-standard','-z'])).split('\0')].filter(Boolean))];}
@@ -231,7 +237,9 @@ export async function stepSplitExecution(run:AutopilotRun,service:SplitExecution
   let job=op.job?await owned(run,child,row.role,op,op.job):await found(run,child,row.role,op);
   if(!job){
     if(op.stage!=='prepared')return halt(run,'子任务启动事实不明，未重派或退还预算。');
-    const target=await assertTarget(run,child,row.role);
+    const recovering=!!child.recovered?.some(entry=>entry.role===row.role&&entry.op.worktree===op.worktree);
+    const target=recovering?await recoveryTarget(run,child,row.role):await assertTarget(run,child,row.role);
+    if(!target)return halt(run,copyNote);
     let prompt=child.cap.text;
     if(row.role==='reviewer')prompt=buildLeadReviewPacket({event:'completed',capsule:child.cap,candidate:child.patch!,report:await report(await readJob(child.writer!.job!)),
       diffSummary:await git((await splitTarget(run,child,'writer')).worktree,['diff','--stat',run.base]),activity:null,verification:null,
@@ -243,21 +251,32 @@ export async function stepSplitExecution(run:AutopilotRun,service:SplitExecution
       checkChoice(settings.workers,selection(g.writer));checkChoice(settings.workers,selection(g.reviewer));
       const recovered = child!.recovered?.some(entry => entry.role === row.role
         && entry.op.worktree === op!.worktree);
-      if (recovered && patchHash(await diff(await assertTarget(run,child!,row.role))) !== op!.seed) return true;
+      if(recovered){
+        const scene=await recoveryTarget(run,child!,row.role);
+        if(!scene)return 'unverifiable' as const;
+        if(patchHash(await diff(scene))!==op!.seed)return true;
+      }
       await updateAutopilot(run.id,r=>{if(dispatchBudget(r)||r.splitExecution!.phase!=='children')throw bad();r.splitExecution!.children.find(x=>x.taskId===child!.taskId)![row.role]!.stage='starting';});
       const jobs=await service.start({run:await readAutopilot(run.id),child:structuredClone(child!),role:row.role,token:op!.token,prompt,target,who:g[row.role]});
       if(jobs.length!==1)throw bad();job=await owned(run,child!,row.role,op!,jobs[0]);
     });
+    if(baselineChanged==='unverifiable')return halt(run,copyNote);
     if (baselineChanged) return halt(run,'子任务恢复副本内容已变化，保留现场，未重新启动。');
   }
   if(!job)throw bad();
-  if(!op.job){await updateAutopilot(run.id,r=>{const o=r.splitExecution!.children.find(x=>x.taskId===child!.taskId)![row.role]!;o.job=job!.id;o.stage='started';});}
+  const jobId=job.id;
+  if(!op.job){await updateAutopilot(run.id,r=>{const o=r.splitExecution!.children.find(x=>x.taskId===child!.taskId)![row.role]!;o.job=jobId;o.stage='started';});}
+  job=await reconcile(job,{cursorTrialOnly:true});
+  const cold=cursorTrialLostNote(job);
+  if(cold)return halt(run,cold);
   if(!terminal(job))return 'waiting';
   const processError=endedProcessError(job);
   if(!job.usage||![job.usage.read,job.usage.cached,job.usage.out].every(x=>Number.isFinite(x)&&x>=0))return halt(run,'子任务缺少结构化用量，未继续消耗共享预算。',child,'usage_unknown');
   const settled = await updateAutopilot(run.id,r=>{const o=r.splitExecution!.children.find(x=>x.taskId===child!.taskId)![row.role]!;if(!o.usage){o.usage=job!.usage!;r.usage??={read:0,cached:0,out:0};r.usage.read+=o.usage.read;r.usage.cached+=o.usage.cached;r.usage.out+=o.usage.out;}o.stage='done';});
   if(processError&&!child.resumes&&!dispatchBudget(settled)&&aiAttempts(settled)<settled.policy.attempts){
-    if (patchHash(await diff(await assertTarget(run,child,row.role))) !== op.seed)
+    const scene=await recoveryTarget(run,child,row.role);
+    if(!scene)return halt(settled,copyNote);
+    if (patchHash(await diff(scene)) !== op.seed)
       return halt(settled,'子任务故障后副本内容已变化，保留现场，未重新启动。',child,'worker_failed');
     await updateAutopilot(run.id,r=>{if(dispatchBudget(r)||aiAttempts(r)>=r.policy.attempts)throw bad();const c=r.splitExecution!.children.find(x=>x.taskId===child!.taskId)!;
       if(c.resumes||c[row.role]?.token!==op.token)throw bad();

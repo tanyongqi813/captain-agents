@@ -1,9 +1,9 @@
 import { join } from 'node:path';
 import { lstat } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { active, selectJobs, updateJob, finish, leftBy } from './job.ts';
+import { active, selectJobs, updateJob, finish, leftBy, readJob, readCursorStallRecord } from './job.ts';
 import type { Job } from './job.ts';
-import { alive, hasCode, writeAtomic, removeTree } from './fsx.ts';
+import { alive, hasCode, writeAtomic, removeTree, withLock, writeJson } from './fsx.ts';
 import { jobDir } from './paths.ts';
 import { result } from './workers.ts';
 import { saveDiff, changedFiles, removeWorktree, worktreeMissing } from './worktree.ts';
@@ -39,9 +39,18 @@ export async function collect(id: string, report: (text: string) => void = () =>
   }
   await reconcileSafely();
 }
-export async function stop(id: string) {
+export async function stop(id: string, options?: { automatic?: true }) {
+  const runnerOwnsStop = (job: Job) => options?.automatic && !!readCursorStallRecord(job).stop;
+  const waiting = (job: Job) => active(job) && !runnerOwnsStop(job);
+  // 第一次取任务后 runner 仍可能记下试行停手意图，所以两次发信号的路径都在任务锁内重读。
+  const updateStop = (id: string, edit: (job: Job) => void) => withLock(jobDir(id), async () => {
+    const job = await readJob(id);
+    if (runnerOwnsStop(job)) return;
+    edit(job);
+    await writeJson(join(jobDir(id), 'job.json'), job);
+  });
   for (const job of await selectJobs(id)) {
-    await updateJob(job.id, j => {
+    await updateStop(job.id, j => {
       // 记录里的准备进程、选手进程可能早就不在了：派发进程或看管进程被直接杀掉时，Windows 上它们直接起的那一个跟着没了，
       // 那一个起的子孙还在跑（platform.ts 的 stillRunning）。这里按记录去找留下的子孙，一律带期限（leftBy）。
       const until = leftBy(j);
@@ -57,19 +66,19 @@ export async function stop(id: string) {
       }
       // 看管进程被杀时选手可能仍在，不能只改一个状态字。
       killGroup(j.workerPid, 'SIGKILL', j.workerSince, undefined, until);
-      j.termination ??= 'manual'; // 主人 stop 的直停路径（看管已不在），和正常收到停止记号一样记 manual。
+      j.termination ??= 'manual'; // 直停路径和正常收到停止记号一样记 manual。
       finish(j, 'stopped');
     });
   }
   const started = Date.now(), deadline = started + 10_000;
   let forced = false;
-  while ((await selectJobs(id)).some(active)) {
+  while ((await selectJobs(id)).some(waiting)) {
     if (Date.now() >= deadline) throw new Error('停止请求已经发出，但看管进程尚未收尾。请查看 supervisor.log 后再运行 status。');
     // Windows：看管进程 5 秒还没自己收尾（卡住了，或还没走到会看停止记号的地方），就和 macOS 上发信号的结果一样：
     // 直接结束它，再停一遍选手的进程树，由这里记成“被停止”。
     if (isWindows && !forced && Date.now() - started >= 5000) {
       forced = true;
-      for (const job of await selectJobs(id)) await updateJob(job.id, j => {
+      for (const job of await selectJobs(id)) await updateStop(job.id, j => {
         if (!active(j)) return;
         if (alive(j.pid, j.pidSince)) { try { process.kill(j.pid!, 'SIGKILL'); } catch (e) { if (!hasCode(e, 'ESRCH')) throw e; } }
         const until = leftBy(j);

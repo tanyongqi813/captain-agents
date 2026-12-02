@@ -1,5 +1,5 @@
-import { listedProviders, listedWho } from './listed.ts';
-import { builtinWhos, floor, isBuiltin, isChannel, isModelName, isWho, keptWhos, loadRoster, setModelsCatalog, spec, specFor, vendorOf, whos } from './roster.ts';
+import { checkListed, listedProviders, listedWho } from './listed.ts';
+import { builtinWhos, floor, isBuiltin, isChannel, isLeadWho, isModelName, isWho, keptWhos, loadRoster, setModelsCatalog, spec, specFor, vendorOf, whos } from './roster.ts';
 import type { Effort, ModelsConfig, Vendor } from './roster.ts';
 import { discoveredModel, readModelsCache, timestamp } from './model-cache.ts';
 import type { ModelsCache } from './model-cache.ts';
@@ -8,7 +8,7 @@ import { readFile } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { paths } from './paths.ts';
 import { hasCode, readOptional, withLock, writeJson } from './fsx.ts';
-import { effectiveWorkers, validateWorkersPatch } from './policy.ts';
+import { checkChoice, effectiveWorkers, validateWorkersPatch } from './policy.ts';
 import type { WorkersPolicy } from './policy.ts';
 import { relativePath } from './project.ts';
 import { deepseekEndpoint, effectiveDeepseekEndpoint } from './deepseek-settings.ts';
@@ -23,8 +23,22 @@ const PROJECT_NAME = /^[\p{L}\p{N}_-]+$/u;
 const isArchived = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 200
   && value.every(n => typeof n === 'string' && n.length <= 64 && n !== '.' && n !== '..' && PROJECT_NAME.test(n));
 const tidyArchived = (names: string[]) => [...new Set(names)].sort((a, b) => a.localeCompare(b, 'zh-CN'));
-export type Settings = { keepAwake: boolean; notifications: boolean; appearance: Appearance; storage: Storage; limits: Limits; archivedProjects: string[]; columns?: Record<string, string>; workers: WorkersPolicy; networkAllowed: boolean; models: ModelsConfig; deepseek: DeepseekEndpoint };
+export type Settings = { keepAwake: boolean; notifications: boolean; appearance: Appearance; storage: Storage; limits: Limits; archivedProjects: string[]; columns?: Record<string, string>; workers: WorkersPolicy; networkAllowed: boolean; models: ModelsConfig; deepseek: DeepseekEndpoint; defaultLead: string | null };
 export type SettingsPatch = Partial<Omit<Settings, 'workers' | 'networkAllowed' | 'models'>> & { workers?: WorkersPolicy };
+const initialDefaultLead = 'codex-6-2-sol:high';
+export function defaultLeadChoice(value: unknown): { who: string; effort: Effort } | null {
+  if (typeof value !== 'string') return null;
+  const [who, effort, ...extra] = value.split(':');
+  if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(who) || !floor.efforts.includes(effort) || extra.length) return null;
+  return { who, effort: effort as Effort };
+}
+// 桥上只收形状：空值，或当前名单里的受信选手加一档强度。平台、策略、下架在落盘时再查。
+export function defaultLeadPatch(value: unknown): string | null {
+  if (value === null) return null;
+  const choice = defaultLeadChoice(value);
+  if (!choice || !isLeadWho(choice.who)) throw new Error('缺省自动负责人须填写受信选手:强度，或设为空。');
+  return `${choice.who}:${choice.effort}`;
+}
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const columns = (value: unknown): value is Record<string, string> => object(value) && Object.values(value).every(v => typeof v === 'string');
 // 派活限制只由主人在桌面应用里修改；同时最多跑不能超过 LIMIT_CAPS。
@@ -65,6 +79,7 @@ function settings(config: Record<string, unknown>): Settings {
     archivedProjects: isArchived(config.archivedProjects) ? tidyArchived(config.archivedProjects) : [],
     workers: effectiveWorkers(config.workers), models,
     deepseek: effectiveDeepseekEndpoint(config.deepseek),
+    defaultLead: Object.hasOwn(config, 'defaultLead') ? (defaultLeadChoice(config.defaultLead) ? config.defaultLead as string : null) : initialDefaultLead,
     // 联网总开关：缺省或写坏了都按关，旧的项目 network 字段忽略。
     networkAllowed: config.networkAllowed === true,
     ...(columns(colors) ? { columns: colors } : {}),
@@ -165,21 +180,32 @@ export async function writeSettings(update: SettingsPatch | ((current: Settings)
     if (object(patch) && Object.hasOwn(patch, 'autoUpdateCheck')) throw new Error('自动检查更新不能通过普通设置补丁修改，请使用专门的开关。');
     if (object(patch) && (Object.hasOwn(patch, 'network') || Object.hasOwn(patch, 'networkAllowed'))) throw new Error('联网不能通过普通设置补丁修改，请使用桌面应用的联网总开关。');
     if (!object(patch) || Object.entries(patch).some(([key, value]) =>
-      key === 'workers' ? false : key === 'deepseek' ? (() => { try { deepseekEndpoint(value); return false; } catch { return true; } })()
+      key === 'workers' || key === 'defaultLead' ? false : key === 'deepseek' ? (() => { try { deepseekEndpoint(value); return false; } catch { return true; } })()
         : key === 'columns' ? !columns(value) : key === 'appearance' ? !isAppearance(value) : key === 'storage' ? !isStorage(value) : key === 'limits' ? !isLimits(value) : key === 'archivedProjects' ? !isArchived(value) : !['keepAwake', 'notifications'].includes(key) || typeof value !== 'boolean')) {
       throw new Error(`设置不合法：防休眠和通知须为开或关，外观须为跟随系统、浅色或深色，自动清理须为开或关、天数只能 7、14、30，同时最多跑 1–${LIMIT_CAPS.maxRunning} 件、额度停派线只能 50%、60%、70%、80%、90%、不设限，归档项目须为项目名列表，列颜色须为文字映射。`);
     }
     const workersPatch = Object.hasOwn(patch, 'workers') ? validateWorkersPatch(patch.workers) : {};
     const workers = { ...current.workers, ...workersPatch };
     if (!keptWhos.some(who => workers[who]?.enabled)) throw new Error('至少要有一位选手开着，请先打开另一位选手。');
+    const checkLead = Object.hasOwn(patch, 'defaultLead') && patch.defaultLead !== null;
+    const listed = Object.keys(workersPatch).length || checkLead ? await listedProviders() : null;
     if (Object.keys(workersPatch).length) {
-      const listed = await listedProviders(), available = keptWhos.filter(who => listedWho(listed, who));
+      const available = keptWhos.filter(who => listedWho(listed!, who));
       if (available.length && !available.some(who => workers[who]?.enabled)) throw new Error('至少要有一位选手开着，请先打开另一位选手。');
+    }
+    if (checkLead) {
+      const choice = defaultLeadChoice(patch.defaultLead);
+      if (!choice || !isLeadWho(choice.who)) throw new Error('缺省自动负责人须填写受信选手:强度，或设为空。');
+      setModelsCatalog(await readModelsCache());
+      checkChoice(workers, choice);
+      checkListed(listed!, [choice]);
     }
     const archived = patch.archivedProjects ? { archivedProjects: tidyArchived(patch.archivedProjects) } : {};
     const deepseek = patch.deepseek ? { deepseek: deepseekEndpoint(patch.deepseek) } : {};
     const { network: _network, ...retained } = config;
-    const next: Record<string, unknown> = { ...retained, ...current, ...patch, ...archived, ...deepseek, workers };
+    // 普通保存保留缺省负责人的原始字段，连同缺项或暂时无法使用的选择。
+    const { defaultLead: _defaultLead, ...effective } = current;
+    const next: Record<string, unknown> = { ...retained, ...effective, ...patch, ...archived, ...deepseek, workers };
     if (deepseek.deepseek && (deepseek.deepseek.baseUrl !== current.deepseek.baseUrl || deepseek.deepseek.wireApi !== current.deepseek.wireApi)) {
       delete next.deepseekCatalogRefresh;
     }
@@ -194,6 +220,20 @@ export async function setNetworkAllowed(on: unknown): Promise<void> {
     const config = await readConfig();
     const { network: _network, ...retained } = config;
     await writeJson(join(paths().home, 'config.json'), { ...retained, networkAllowed: on });
+  });
+}
+
+// Cursor 看管使用专用入口，与普通设置补丁共用配置锁。
+export type CursorStallMode = 'off' | 'warn' | 'trial-stop';
+export async function readCursorStallMode(): Promise<CursorStallMode> {
+  const value = (await readConfig()).cursorStallMode;
+  return value === 'warn' || value === 'trial-stop' ? value : 'off';
+}
+export async function setCursorStallMode(mode: unknown): Promise<void> {
+  if (mode !== 'off' && mode !== 'warn' && mode !== 'trial-stop') throw new Error('Cursor 停滞看管档位无效。');
+  await withLock(paths().home, async () => {
+    const config = await readConfig();
+    await writeJson(join(paths().home, 'config.json'), { ...config, cursorStallMode: mode });
   });
 }
 

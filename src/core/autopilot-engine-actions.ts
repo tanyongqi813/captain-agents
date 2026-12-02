@@ -1,14 +1,19 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { hasCode } from './fsx.ts';
-import { readJob } from './job.ts';
+import { active, readCursorStallRecord, readJob, reconcile } from './job.ts';
 import type { Job } from './job.ts';
+import { jobDir } from './paths.ts';
+import { samePath } from './platform.ts';
 import { advance, diagnosesOf, dispatchBudget, isEndedState, newToken, readAutopilot, updateAutopilot } from './autopilot.ts';
 import type { AutopilotAction, AutopilotAttempt, AutopilotRun, BudgetLimit } from './autopilot.ts';
 import { redactText } from './autopilot-diagnosis.ts';
 import type { OwnerCode } from './autopilot-diagnosis.ts';
 import { currentLeadCapsule } from './lead-runtime.ts';
-import { captureAutopilotPatch } from './autopilot-worktree.ts';
+import { captureAutopilotPatch, saveAutopilotPatch } from './autopilot-worktree.ts';
 import type { AutopilotDeps } from './autopilot-engine-types.ts';
-import { depsOf } from './autopilot-engine-services.ts';
+import { depsOf, selectOf } from './autopilot-engine-services.ts';
+import { cursorStallLabel } from './execution-guard-runtime.ts';
 
 // 动作锁等多久：这里等的是"另一个推进器正在派活"，正常最多等一次派活的时间，所以给足两分钟。
 export const ACTION_LOCK_WAIT_MS = 120_000;
@@ -21,20 +26,72 @@ export const allJobs = (run: AutopilotRun): string[] => [...new Set([
   ...(run.flow?.reviews.flatMap(item => item.jobs ?? []) ?? []),
 ])];
 
+async function stopForAutopilot(id: string, stopJob: NonNullable<AutopilotDeps['stopJob']>) {
+  const job = await readJob(id).catch(() => null);
+  // 已有试行意图的任务由自己的 runner 收尾。失联只对账，不能走按旧进程号停止的命令。
+  if (job && readCursorStallRecord(job).stop) {
+    if (job.id === id) await reconcile(job, { cursorTrialOnly: true });
+    return;
+  }
+  await stopJob(id);
+}
+
 // 认领放在动作锁里，所以不会和正在派活的那一步打对台。
 export async function exhaust(id: string, limit: BudgetLimit, deps: AutopilotDeps): Promise<'ended'> {
   const runner = depsOf(deps);
   const run = await readAutopilot(id);
-  if(run.splitExecution){const {stopSplitExecutionJobs}=await import('./split-execution.ts');await stopSplitExecutionJobs(run,runner.stopJob);}
+  if(run.splitExecution){const {stopSplitExecutionJobs}=await import('./split-execution.ts');await stopSplitExecutionJobs(run,job => stopForAutopilot(job, runner.stopJob));}
   const jobs = new Set(allJobs(run));
   if (run.action && !run.action.jobs?.length) {
     const found = await runner.find(run, run.action).catch(() => null);
     for (const job of found ?? []) jobs.add(job);
   }
-  for (const job of jobs) await runner.stopJob(job).catch(() => {});
+  for (const job of jobs) await stopForAutopilot(job, runner.stopJob).catch(() => {});
   await updateAutopilot(id, current => {
     if (isEndedState(current.state)) return;
     advance(current, { kind: 'budget', limit });
+  });
+  return 'ended';
+}
+
+// 资格复核失败时仍持动作锁。登记的任务号和按令牌找回的任务都要核对归属。
+export async function stopIneligibleLead(run: AutopilotRun, authority: string, deps: AutopilotDeps): Promise<'ended'> {
+  const runner = depsOf(deps), action = run.action;
+  if (run.splitExecution) {
+    const { stopSplitExecutionJobs } = await import('./split-execution.ts');
+    await stopSplitExecutionJobs(run, job => stopForAutopilot(job, runner.stopJob));
+  }
+  const attempt = run.attempts.find(entry => entry.token === action?.token);
+  const review = run.flow?.reviews.find(entry => entry.token === action?.token);
+  const roles = new Map([
+    ...run.attempts.map(entry => [entry.token, 'writer'] as const),
+    ...(run.flow?.reviews.map(entry => [entry.token, 'reviewer'] as const) ?? []),
+  ]);
+  const jobs = new Set(allJobs(run));
+  if (action && !action.jobs?.length) {
+    for (const id of await runner.find(run, action).catch(() => null) ?? []) jobs.add(id);
+  }
+  const recovered: string[] = [];
+  let stopFailed = false;
+  for (const id of jobs) {
+    const job = await readJob(id).catch(() => null), binding = job?.autopilot;
+    if (!job || job.id !== id || binding?.run !== run.id || job.project !== run.project || typeof job.repo !== 'string' || !samePath(job.repo, run.repo)
+      || !job.autopilotRole || roles.get(binding.token) !== job.autopilotRole) continue;
+    if (job.autopilotRole === 'reviewer' && (job.mode !== 'read-only' || selectOf(job) !== authority)) continue;
+    if (binding.token === action?.token) recovered.push(id);
+    if (active(job) || job.state === 'lost') {
+      try { await stopForAutopilot(id, runner.stopJob); } catch { stopFailed = true; }
+    }
+  }
+  await updateAutopilot(run.id, current => {
+    if (isEndedState(current.state)) return;
+    if (recovered.length) {
+      const entry = attempt ? current.attempts.find(item => item.token === attempt.token)
+        : current.flow?.reviews.find(item => item.token === review?.token);
+      if (entry && !entry.jobs?.length) entry.jobs = recovered;
+    }
+    const note = `本次自动负责人 ${authority} 已不可用，已停止自动推进，任务和副本保留，请主人接手。`;
+    advance(current, { kind: 'blocked', note: stopFailed ? `${note} 有任务未能确认停止，请查看任务状态。` : note });
   });
   return 'ended';
 }
@@ -179,25 +236,37 @@ export async function recoverContinue(id: string, action: AutopilotAction, deps:
   if (!entries.length) return giveUp('resume_unverified', '续接的轮次信息没落下，没法确认上一轮有没有被叫醒，请主人接手。');
   const woke: string[] = [];
   let prepared = false;
+  let trial = false;
+  let missingAfter: number | undefined;
   for (const entry of entries) {
     let job: Job;
     try { job = await readJob(entry.job); }
     catch {
-      if (woke.length) for (const item of woke) await runner.stopJob(item).catch(() => {});
-      return giveUp('resume_unverified', '要续接的任务记录缺失或损坏，没法确认上一轮有没有被叫醒，请主人接手。');
+      missingAfter ??= woke.length;
+      continue;
     }
     if ((job.resume?.round ?? 1) < entry.round) continue;   // 还停在上一轮：这件没叫醒
-    woke.push(job.id);
+    woke.push(entry.job);
+    trial ||= !!trialStopForAction(run, action, entry.job, job);
     // 轮号已经推到目标轮，但看管进程还没起来：准备了，没真正启动。
     if ((job.state === 'queued' || job.state === 'running') && !job.pid) prepared = true;
   }
+  if (trial) {
+    if (await runner.inspect(woke) === 'running') return 'waiting';
+    await settle(id, action, woke, 'failed', deps);
+    return 'acted';
+  }
+  if (missingAfter !== undefined) {
+    for (const job of woke.slice(0, missingAfter)) await stopForAutopilot(job, runner.stopJob).catch(() => {});
+    return giveUp('resume_unverified', '要续接的任务记录缺失或损坏，没法确认上一轮有没有被叫醒，请主人接手。');
+  }
   if (!woke.length) return startAction(id, action, deps);   // 一件都没叫醒：同一个令牌照原样再来一次
   if (woke.length !== entries.length) {
-    for (const job of woke) await runner.stopJob(job).catch(() => {});
+    for (const job of woke) await stopForAutopilot(job, runner.stopJob).catch(() => {});
     return giveUp('resume_unverified', `只叫醒了 ${woke.length} / ${entries.length} 件活，已经停掉叫醒的那几件，请主人接手。`);
   }
   if (prepared) {
-    for (const job of woke) await runner.stopJob(job).catch(() => {});
+    for (const job of woke) await stopForAutopilot(job, runner.stopJob).catch(() => {});
     return giveUp('resume_pending', '补做已经准备好，但没真正启动；副本和上一轮的改动都还在，请主人接手续跑。');
   }
   await updateAutopilot(id, current => { if (current.action?.token === action.token) current.action.jobs = woke; });
@@ -222,14 +291,82 @@ export function recordUsage(run: AutopilotRun, action: AutopilotAction, usage: {
   run.usage.read += add.read; run.usage.cached += add.cached; run.usage.out += add.out;
 }
 
+function trialStopForAction(run: AutopilotRun, action: AutopilotAction, id: string, job: Job) {
+  const stop = readCursorStallRecord(job).stop;
+  const trialState = job.state === 'running' ||
+    (job.state === 'stopped' || job.state === 'lost') && Number.isFinite(Date.parse(job.ended ?? ''));
+  if (!stop || !trialState || job.id !== id || job.autopilot?.run !== run.id
+    || (job.autopilotRole && job.autopilotRole !== 'writer')
+    || job.project !== run.project || typeof job.repo !== 'string' || !samePath(job.repo, run.repo)) return null;
+  const resumed = action.resume?.find(entry => entry.job === id);
+  if (stop.round !== (resumed?.round ?? 1)) return null;
+  if (job.autopilot.token === action.token) return stop;
+  // 旧令牌只认已预留的目标轮：启动任务后、换令牌前推进器中断时，上一尝试必须确实拥有这个任务。
+  const previous = run.attempts.filter(entry => entry.node === action.node && entry.attempt < action.attempt).at(-1);
+  return action.mode === 'continue' && resumed && previous?.token === job.autopilot.token && previous.jobs?.includes(id) ? stop : null;
+}
+
+// 动作锁由推进器持有。运行锁里重读任务，摘要、补丁引用和交回状态同一次写入。
+async function settleCursorTrial(id: string, action: AutopilotAction, jobs: string[], usage: Parameters<typeof recordUsage>[2], deps: AutopilotDeps) {
+  let handled = false;
+  await updateAutopilot(id, async run => {
+    if (run.action?.token !== action.token || isEndedState(run.state)) { handled = true; return; }
+    const attempt = run.attempts.find(item => item.token === action.token && item.node === run.action?.node);
+    if (!attempt) return;
+    const related = [...new Set([...jobs, ...(run.action.jobs ?? []), ...(attempt.jobs ?? [])])];
+    const records = await Promise.all(related.map(job => readJob(job).catch(error => {
+      if (hasCode(error, 'ENOENT') || error instanceof SyntaxError) return null;
+      throw error;
+    })));
+    const trials = records.flatMap((job, i) => {
+      const stop = job && trialStopForAction(run, run.action!, related[i], job);
+      return stop && job ? [{ job: related[i], lost: job.state === 'lost', ...stop }] : [];
+    });
+    if (!trials.length) return;
+    handled = true;
+    if (records.some(job => job && active(job))) return;
+    const lost = trials.find(item => item.lost);
+    const first = lost ?? trials.find(item => item.patchArchived) ?? trials[0];
+    let patch: string | undefined;
+    if (!lost) {
+      try {
+        if (run.flow && records.every(job => job && job.state !== 'lost'))
+          patch = await (deps.flow?.capture ?? captureAutopilotPatch)(run, 'writer');
+        else if (first.patchArchived) patch = await saveAutopilotPatch(run, await readFile(join(jobDir(first.job), 'diff.patch'), 'utf8'));
+      } catch { /* 仍回交，任务原始归档或副本保留。 */ }
+    }
+    const more = trials.length > 1 ? `（同一动作共 ${trials.length} 件记录了停手意图）` : '';
+    const summary = `Cursor 试行停手：任务 ${first.job} 第 ${first.round} 轮，${cursorStallLabel(first.reason)}${more}。`;
+    const note = summary + (lost
+      ? '看管进程失联，请先核对残留进程，再检查日志、报告和副本。本轮补丁快照未能核对。'
+      : `请查看本轮报告和改动${patch ? '。' : '，补丁快照未能核对。'}`);
+    attempt.outcome = 'blocked'; attempt.jobs = related; attempt.note = note;
+    if (patch) attempt.patch = patch;
+    const node = run.nodes.find(item => item.id === action.node);
+    if (node) node.state = 'failed';
+    recordUsage(run, action, usage);
+    advance(run, { kind: 'blocked', note });
+  });
+  return handled;
+}
+
 // 落盘一步的结果：只有令牌还是当前的那个推进器能写。
 // 失败不再自己重试：先转 diagnosing，由只读负责人诊断（TASK-010）决定续做、重试、转验收、细拆还是交给主人。
 export async function settle(id: string, action: AutopilotAction, jobs: string[], outcome: 'done' | 'failed', deps: AutopilotDeps): Promise<void> {
   const usage = await depsOf(deps).usage(jobs).catch(() => undefined);
   const before = await readAutopilot(id);
+  if (before.action?.token !== action.token || isEndedState(before.state)) return;
+  const attemptJobs = before.attempts.find(item => item.token === action.token)?.jobs ?? [];
+  const related = [...new Set([...jobs, ...(before.action.jobs ?? []), ...attemptJobs])];
+  const records = await Promise.all(related.map(job => readJob(job).catch(() => null)));
+  if (records.some((job, i) => job && trialStopForAction(before, before.action!, related[i], job))
+    && await settleCursorTrial(id, action, jobs, usage, deps)) return;
   let candidate: string | undefined;
   if (before.flow) {
-    try { candidate = await (deps.flow?.capture ?? captureAutopilotPatch)(before, 'writer'); }
+    try {
+      if (records.some(job => job?.state === 'lost' && readCursorStallRecord(job).stop)) throw new Error('有任务失联，未核对副本。');
+      candidate = await (deps.flow?.capture ?? captureAutopilotPatch)(before, 'writer');
+    }
     catch {
       await updateAutopilot(id, run => {
         if (run.action?.token !== action.token) return;

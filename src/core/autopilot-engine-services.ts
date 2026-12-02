@@ -4,7 +4,7 @@ import { alive } from './platform.ts';
 import { matchesHeldLock, withLock, writeAtomic, hasCode } from './fsx.ts';
 import { projectClaimLease } from './planning-transaction.ts';
 import { rememberSession, resumeMember, wakeGate } from './wake.ts';
-import { finish, leftBy, readJob, updateJob } from './job.ts';
+import { finish, leftBy, readJob, readCursorStallRecord, updateJob } from './job.ts';
 import type { Job } from './job.ts';
 import { paths, safeName } from './paths.ts';
 import { stop } from './commands.ts';
@@ -34,7 +34,7 @@ async function abortStarted(ids: string[]) {
   for (const id of ids) {
     try {
       await updateJob(id, current => {
-        if (current.state !== 'queued' && current.state !== 'running') return;
+        if ((current.state !== 'queued' && current.state !== 'running') || readCursorStallRecord(current).stop) return;
         current.stopRequested = true;
         current.termination ??= 'manual';
         const until = leftBy(current);
@@ -180,7 +180,7 @@ export const startByDispatch: NonNullable<AutopilotDeps['start']> = async intent
   return { jobs: jobs.map(job => job.id) };
 };
 
-const stopByCommand: NonNullable<AutopilotDeps['stopJob']> = async job => { await stop(job); };
+const stopByCommand: NonNullable<AutopilotDeps['stopJob']> = async job => { await stop(job, { automatic: true }); };
 
 // 生产诊断：先自己查一次额度（拒绝时能给可区分的原因码，不用猜派活的报错文字），
 // 再走现有派活入口（策略、额度、隔离、并发、登录检查都在里面），只读、题目就是诊断包。

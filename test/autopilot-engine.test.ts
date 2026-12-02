@@ -1738,3 +1738,291 @@ test('租约恢复反馈：拒绝后登记已变化不冒称进程仍活', async
   const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['codex:high'] });
   await assert.rejects(resumeAutopilot(run.id, { launch: async () => false }), /本次未启动，登记已发生变化/);
 });
+
+test('Cursor 试行停手冷读只认领现有动作，等同动作的其他任务结束后回交，重复推进零重派', async t => {
+  await start(t);
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['codex:high'] });
+  const w = diagWorld();
+  const at = new Date().toISOString(), token = 'cursor-cold-stop';
+  const job = 'cursor-cold', sibling = 'cursor-sibling';
+  for (const id of [job, sibling]) {
+    await mkdir(jobDir(id), { recursive: true });
+    await writeFile(join(jobDir(id), 'job.json'), JSON.stringify({
+      id, project: run.project, repo: run.repo, autopilot: { run: run.id, token },
+      who: 'cursor-grok', state: id === job ? 'stopped' : 'running',
+      ...(id === job ? { ended: at, termination: 'stalled', stopRequested: true,
+        cursorStallStop: { round: 1, reason: 'first-event-wait', at, patchArchived: true } } : {}),
+    }));
+  }
+  const patch = '这轮未接受的改动\n';
+  await writeFile(join(jobDir(job), 'diff.patch'), patch);
+  w.evidence.set(token, [job, sibling]);
+  w.deps.inspect = undefined; // 用真实任务登记核对同一动作的任务是否都已收尾。
+  await updateAutopilot(run.id, current => {
+    current.state = 'executing';
+    current.nodes[0].state = 'running'; current.nodes[0].attempts = 1;
+    current.action = { token, node: run.taskId, attempt: 1, at, phase: 'execute' };
+    current.attemptCount = 1;
+    current.attempts.push({ token, node: run.taskId, attempt: 1, at });
+  });
+  assert.equal((await reconcileAutopilot(await readAutopilot(run.id))).state, 'recovering');
+  assert.equal(await stepAutopilot(run.id, w.deps), 'waiting');
+  assert.equal((await readAutopilot(run.id)).ownerEvent, undefined);
+  assert.deepEqual(w.stopped, []);
+  const { updateJob } = await import('../src/core/job.ts');
+  await updateJob(sibling, j => { j.state = 'done'; j.ended = at; });
+  assert.equal(await stepAutopilot(run.id, w.deps), 'acted');
+  const after = await readAutopilot(run.id);
+  assert.equal(after.state, 'needs_owner');
+  assert.equal(after.action, undefined);
+  assert.ok(after.ownerEvent);
+  assert.match(after.reason!, /Cursor 试行停手.*cursor-cold.*第 1 轮/);
+  assert.deepEqual(after.attempts[0].jobs, [job, sibling]);
+  assert.equal(after.attempts[0].outcome, 'blocked');
+  const { readAutopilotPatch } = await import('../src/core/autopilot-worktree.ts');
+  assert.equal(await readAutopilotPatch(after, after.attempts[0].patch!), patch);
+  assert.equal(await stepAutopilot(run.id, w.deps), 'ended');
+  assert.deepEqual(await readAutopilot(run.id), after);
+  assert.deepEqual([w.starts.length, w.diagCalls.length, w.stopped.length], [0, 0, 0]);
+});
+
+test('Cursor 续跑换令牌前中断仍按目标轮回交，归档未经确认时保留上一轮补丁原件', async t => {
+  const { run, id } = await continueReady(t);
+  const at = new Date().toISOString(), w = diagWorld();
+  const { updateJob } = await import('../src/core/job.ts');
+  w.deps.inspect = undefined;
+  await updateJob(id, job => {
+    job.who = 'cursor-grok'; job.resume = { round: 2, prompt: 'prompt-r2.md' };
+    job.state = 'stopped'; job.ended = at; job.stopRequested = true;
+    job.autopilot = { run: run.id, token: 'writer-token' };
+    job.cursorStallStop = { round: 2, reason: 'unfinished-read', at };
+  });
+  await writeFile(join(jobDir(id), 'diff.patch'), '上一轮的补丁');
+  assert.equal((await reconcileAutopilot(await readAutopilot(run.id))).state, 'recovering');
+  assert.equal(await stepAutopilot(run.id, w.deps), 'acted');
+  const after = await readAutopilot(run.id);
+  assert.equal(after.state, 'needs_owner');
+  assert.match(after.reason!, /第 2 轮.*读取/);
+  assert.equal(after.attemptCount, 2);
+  assert.equal(after.attempts[1].patch, undefined);
+  assert.match(after.reason!, /补丁快照未能核对/);
+  assert.equal(await readFile(join(jobDir(id), 'diff.patch'), 'utf8'), '上一轮的补丁');
+  assert.equal(await stepAutopilot(run.id, w.deps), 'ended');
+  assert.deepEqual([w.starts.length, w.diagCalls.length], [0, 0]);
+});
+
+test('Cursor 的旧轮次或其他动作停手标记不能替当前动作回交', async t => {
+  const { run, id } = await continueReady(t);
+  const at = new Date().toISOString(), w = diagWorld();
+  const { updateJob } = await import('../src/core/job.ts');
+  w.deps.inspect = undefined;
+  await updateJob(id, job => {
+    job.who = 'cursor-grok'; job.resume = { round: 2, prompt: 'prompt-r2.md' };
+    job.state = 'stopped'; job.ended = at; job.stopRequested = true;
+    job.autopilot = { run: run.id, token: 'continue-token' };
+    job.cursorStallStop = { round: 1, reason: 'unfinished-read', at };
+  });
+  assert.equal(await stepAutopilot(run.id, w.deps), 'acted');
+  assert.equal((await readAutopilot(run.id)).state, 'diagnosing');
+  // 把动作恢复到待结算：轮号正确但令牌不属于前一尝试或本次尝试也不能认领。
+  await updateAutopilot(run.id, current => {
+    current.state = 'recovering';
+    current.action = { token: 'continue-token', node: run.taskId, attempt: 2, at, mode: 'continue',
+      prompt: '接着做', resume: [{ job: id, round: 2 }] };
+  });
+  await updateJob(id, job => {
+    job.autopilot = { run: run.id, token: 'unrelated-token' };
+    job.cursorStallStop = { round: 2, reason: 'unfinished-read', at };
+  });
+  assert.equal(await stepAutopilot(run.id, w.deps), 'acted');
+  assert.equal((await readAutopilot(run.id)).state, 'diagnosing');
+  assert.deepEqual([w.starts.length, w.diagCalls.length], [0, 0]);
+});
+
+test('Cursor 试行停手保留写手补丁快照且不会启动负责人复审或替补', async t => {
+  await start(t);
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['cursor-grok:high'],
+    reviewer: 'codex-luna:high', leadReview: true, fallbackWriters: ['codex:high'] });
+  const w = diagWorld(), at = new Date().toISOString(), token = 'cursor-writer-stop', id = 'cursor-writer';
+  const patch = '写手停下时的改动\n';
+  const { saveAutopilotPatch, readAutopilotPatch } = await import('../src/core/autopilot-worktree.ts');
+  let reviews = 0;
+  w.deps.flow = {
+    capture: current => saveAutopilotPatch(current, patch),
+    startReview: async () => { reviews++; throw new Error('替身：不应启动审查'); },
+  };
+  w.deps.inspect = undefined;
+  await mkdir(jobDir(id), { recursive: true });
+  await writeFile(join(jobDir(id), 'job.json'), JSON.stringify({
+    id, project: run.project, repo: run.repo, autopilot: { run: run.id, token }, autopilotRole: 'writer',
+    who: 'cursor-grok', state: 'stopped', ended: at, termination: 'stalled', stopRequested: true,
+    cursorStallStop: { round: 1, reason: 'first-event-wait', at },
+  }));
+  await updateAutopilot(run.id, current => {
+    current.state = 'recovering';
+    current.nodes[0].state = 'running'; current.nodes[0].attempts = 1;
+    current.action = { token, node: run.taskId, attempt: 1, at, phase: 'execute', jobs: [id] };
+    current.attemptCount = 1;
+    current.attempts.push({ token, node: run.taskId, attempt: 1, at, jobs: [id] });
+  });
+  assert.equal(await stepAutopilot(run.id, w.deps), 'acted');
+  const after = await readAutopilot(run.id);
+  assert.equal(after.state, 'needs_owner');
+  assert.equal(await readAutopilotPatch(after, after.attempts[0].patch!), patch);
+  assert.equal(await stepAutopilot(run.id, w.deps), 'ended');
+  assert.equal(after.writerQueue?.index, 0);
+  assert.equal(after.flow?.reviews.length, 0);
+  assert.deepEqual([w.starts.length, w.diagCalls.length, reviews], [0, 0, 0]);
+});
+
+for (const mode of ['execute', 'continue'] as const) {
+  test(`Cursor 看管失联由生产检查回交（${mode}），保留归档且零自动信号、零重派`, async t => {
+    const continuation = mode === 'continue'
+      ? await continueReady(t, {}, [{ job: 'missing-job', round: 2 }, { job: 'review-job', round: 2 }])
+      : null;
+    const c = continuation?.c ?? await start(t);
+    const run = continuation?.run ?? await createAutopilot({ project: 'demo', taskId: 'TASK-002', who: ['cursor-grok:high'],
+      reviewer: 'codex-luna:high', leadReview: true, fallbackWriters: ['codex:high'] });
+    const id = continuation?.id ?? 'cursor-lost', sibling = 'cursor-sibling';
+    const token = continuation ? 'continue-token' : 'cursor-lost-execute';
+    const at = new Date().toISOString(), round = continuation ? 2 : 1;
+    const { updateJob } = await import('../src/core/job.ts');
+    const { saveAutopilotPatch, readAutopilotPatch } = await import('../src/core/autopilot-worktree.ts');
+    const saved = await saveAutopilotPatch(run, '已保存的旧快照\n');
+    const oldGroup = 2_147_483_500;
+    const signals: (NodeJS.Signals | number | undefined)[] = [];
+    const kill = process.kill.bind(process);
+    t.mock.method(process, 'kill', (pid: number, signal?: NodeJS.Signals | number) => {
+      if (Math.abs(pid) !== oldGroup) return kill(pid, signal);
+      signals.push(signal);
+      return true;
+    });
+    const w = diagWorld();
+    w.deps.inspect = undefined;
+    let captures = 0, reviews = 0;
+    w.deps.flow = {
+      capture: async () => { captures++; throw new Error('仍可能有残留进程在写'); },
+      startReview: async () => { reviews++; throw new Error('不应启动复审'); },
+    };
+    const intent = { round, reason: 'unfinished-read', at, finalAwakeMs: 1_200_000 };
+    await mkdir(jobDir(id), { recursive: true });
+    await writeFile(join(jobDir(id), 'job.json'), JSON.stringify({
+      id, project: run.project, repo: run.repo, worktree: c.repo, created: at, started: at,
+      autopilot: { run: run.id, token: continuation ? 'writer-token' : token }, autopilotRole: 'writer',
+      who: 'cursor-grok', state: 'running', workerPid: oldGroup, stopRequested: true, cursorStallStop: intent,
+      ...(continuation ? { resume: { round, prompt: 'prompt-r2.md' } } : {}),
+    }));
+    await writeFile(join(jobDir(id), 'diff.patch'), '看管失联前留下的补丁\n');
+    if (!continuation) {
+      await mkdir(jobDir(sibling), { recursive: true });
+      await writeFile(join(jobDir(sibling), 'job.json'), JSON.stringify({
+        id: sibling, project: run.project, repo: run.repo, created: at, who: 'cursor-grok', state: 'running',
+        autopilot: { run: run.id, token },
+      }));
+    }
+    await updateAutopilot(run.id, current => {
+      current.state = 'recovering';
+      if (continuation) current.attempts[1].patch = saved;
+      else {
+        current.nodes[0].state = 'running'; current.nodes[0].attempts = 1;
+        current.action = { token, node: run.taskId, attempt: 1, at, phase: 'execute', jobs: [sibling, id] };
+        current.attemptCount = 1;
+        current.attempts.push({ token, node: run.taskId, attempt: 1, at, jobs: [sibling, id], patch: saved });
+      }
+    });
+    if (!continuation) {
+      assert.equal(await stepAutopilot(run.id, w.deps), 'waiting');
+      assert.equal((await readJob(id)).state, 'lost');
+      assert.equal((await readJob(sibling)).state, 'running', '普通任务只读取登记');
+      assert.equal((await readAutopilot(run.id)).ownerEvent, undefined);
+      await updateJob(sibling, job => { job.state = 'done'; job.ended = at; });
+    }
+    assert.equal(await stepAutopilot(run.id, w.deps), 'acted');
+    const after = await readAutopilot(run.id), lost = await readJob(id);
+    assert.equal(after.state, 'needs_owner');
+    assert.equal(after.action, undefined);
+    assert.match(after.reason!, new RegExp(`任务 ${id} 第 ${round} 轮.*看管进程失联.*核对残留进程.*补丁快照未能核对`));
+    assert.equal(after.attempts.at(-1)?.outcome, 'blocked');
+    assert.equal(after.attempts.at(-1)?.patch, saved);
+    assert.equal(await readAutopilotPatch(after, saved), '已保存的旧快照\n');
+    assert.equal(await readFile(join(jobDir(id), 'diff.patch'), 'utf8'), '看管失联前留下的补丁\n');
+    assert.equal(lost.state, 'lost');
+    assert.equal(lost.termination, undefined);
+    assert.deepEqual(lost.cursorStallStop, intent);
+    assert.equal(lost.worktree, c.repo);
+    assert.equal(await stepAutopilot(run.id, w.deps), 'ended');
+    assert.deepEqual(await readAutopilot(run.id), after);
+    assert.deepEqual(signals, []);
+    assert.deepEqual([w.starts.length, w.diagCalls.length, w.stopped.length, captures, reviews], [0, 0, 0, 0, 0]);
+  });
+}
+
+for (const phase of ['review', 'diagnose'] as const) {
+  test(`Cursor 冷记录经过生产${phase === 'review' ? '独立审查' : '诊断'}失败收尾，旧进程组收到零信号`, async t => {
+    const c = await start(t);
+    const run = await createAutopilot({ project: 'demo', taskId: 'TASK-002',
+      who: [phase === 'review' ? 'codex:high' : 'cursor-grok:high'],
+      ...(phase === 'review' ? { reviewer: 'cursor-grok:high' } : {}) });
+    const { saveAutopilotPatch, readAutopilotPatch } = await import('../src/core/autopilot-worktree.ts');
+    const candidate = await saveAutopilotPatch(run, '此前写手已归档的补丁\n');
+    const id = `cursor-cold-${phase}`, token = `cold-${phase}-token`, at = new Date().toISOString();
+    const oldGroup = 2_147_483_500;
+    const intent = { round: 1, reason: 'first-event-wait', at, finalAwakeMs: 900_000 };
+    await mkdir(jobDir(id), { recursive: true });
+    await writeFile(join(jobDir(id), 'job.json'), JSON.stringify({
+      id, project: run.project, repo: run.repo, worktree: c.repo, who: 'cursor-grok', effort: 'high', mode: 'read-only',
+      ...(phase === 'review' ? { autopilotRole: 'reviewer' } : {}), autopilot: { run: run.id, token },
+      created: at, started: at, state: 'running', workerPid: oldGroup, stopRequested: true, cursorStallStop: intent,
+    }));
+    for (const file of ['run.log', 'report.md', 'diff.patch']) await writeFile(join(jobDir(id), file), `原件 ${file}`);
+    await writeFile(join(c.repo, '冷现场.txt'), '原副本的改动');
+    await updateAutopilot(run.id, current => {
+      current.state = phase === 'review' ? 'reviewing' : 'diagnosing';
+      current.nodes[0].state = 'running'; current.nodes[0].attempts = 1;
+      current.attemptCount = 1;
+      current.attempts.push({ token: 'writer-token', node: run.taskId, attempt: 1, at, jobs: ['writer-job'], patch: candidate,
+        outcome: phase === 'review' ? 'done' : 'failed' });
+      current.action = { token, node: run.taskId, attempt: 1, at, phase, jobs: [id] };
+      if (phase === 'review') {
+        current.flow!.candidate = { hash: candidate, node: run.taskId, jobs: ['writer-job'] };
+        current.flow!.reviews.push({ token, node: run.taskId, at, candidate, jobs: [id] });
+      } else {
+        current.diagnoses = [{ token, node: run.taskId, attempt: 1, at, fingerprint: '0123456789abcdef', jobs: [id] }];
+      }
+    });
+    const signals: (NodeJS.Signals | number | undefined)[] = [];
+    const kill = process.kill.bind(process);
+    const spy = t.mock.method(process, 'kill', (pid: number, signal?: NodeJS.Signals | number) => {
+      if (Math.abs(pid) !== oldGroup) return kill(pid, signal);
+      signals.push(signal);
+      return true;
+    });
+    try {
+      const unexpected = () => assert.fail('冷失败不可派活');
+      const deps = { start: unexpected, startDiagnosis: unexpected, flow: { startReview: unexpected } };
+      assert.equal(await stepAutopilot(run.id, deps), 'ended');
+      const after = await readAutopilot(run.id), lost = await readJob(id);
+      assert.equal(after.state, 'needs_owner');
+      assert.equal(after.action, undefined);
+      if (phase === 'review') {
+        assert.match(after.reason!, /Cursor 试行停手.*看管进程失联.*核对残留进程/);
+        assert.equal(after.flow?.candidate?.hash, candidate);
+        assert.equal(after.flow?.reviews[0].verdict, undefined);
+      } else {
+        assert.equal(after.ownerCode, 'diagnosis_crashed');
+        assert.equal(after.diagnoses?.[0].code, 'diagnosis_crashed');
+      }
+      assert.equal(lost.state, 'lost');
+      assert.match(lost.error!, /看管进程失联.*核对残留进程/);
+      assert.equal(lost.termination, undefined);
+      assert.deepEqual(lost.cursorStallStop, intent);
+      assert.equal(lost.worktree, c.repo);
+      assert.equal(await readAutopilotPatch(after, candidate), '此前写手已归档的补丁\n');
+      for (const file of ['run.log', 'report.md', 'diff.patch']) assert.equal(await readFile(join(jobDir(id), file), 'utf8'), `原件 ${file}`);
+      assert.equal(await readFile(join(c.repo, '冷现场.txt'), 'utf8'), '原副本的改动');
+      assert.equal(await stepAutopilot(run.id, deps), 'ended');
+      assert.deepEqual(await readAutopilot(run.id), after);
+      assert.deepEqual(signals, []);
+    } finally { spy.mock.restore(); }
+  });
+}

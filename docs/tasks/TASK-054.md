@@ -1,7 +1,7 @@
 # TASK-054 — 拆分子任务恢复现场失效时转交主人
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `Medium`
 - dependencies: `TASK-053[PASSED|PASSED_WITH_NOTES]`
@@ -14,7 +14,7 @@
 不自动重建副本，不自动换基准，不改拆分模型。
 
 ## 架构设计
-`src/core/split-execution.ts` 的 `assertTarget`（第 112 行定义，第 120、126、155 行调用；2026-12-01 核对）在恢复时抛错的地方，改为在记录锁内把这件活转成 `needs_owner`：保留原动作、用量和现场，零次新启动。来源 TASK-046 F-19。
+`src/core/split-execution.ts::stepSplitExecution` 在结算失败用量后、预留恢复前核对 `assertTarget`，也在已预留的恢复实际启动前复核。恢复现场失效时，在记录锁内把整台执行转为 `needs_owner`，保留原动作、用量和现场，零次新启动。来源 TASK-046 F-19。
 
 ## 兼容要求
 副本内容变化的现有拒绝行为保持不变；正常恢复路径不受影响。

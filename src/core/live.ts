@@ -1,5 +1,6 @@
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { open } from 'node:fs/promises';
 import { StreamParser, LogTail } from './activity.ts';
 import { jobDir } from './paths.ts';
 import { updateJob, readJob } from './job.ts';
@@ -22,14 +23,17 @@ export class LiveProgress {
   private promptBytes?: number;
   private observation?: CursorProgressObserver;
   private observationStarted: number;
+  private observationAtLineEnd = false;
 
-  constructor(job: Job, now = Date.now()) {
+  constructor(job: Job, now = Date.now(), checkObservation = false) {
     this.job = job; this.parser = new StreamParser(job.who, job.worktree);
     this.lastCount = this.lastWrite = now;
     this.sampledAt = new Date(now).toISOString();
     this.observationStarted = now;
+    this.checkObservation = checkObservation;
     if (this.parser.format === 'cursor') this.observation = new CursorProgressObserver({ at: now, asleepMs: 0 }, randomBytes(32).toString('hex'));
   }
+  private readonly checkObservation: boolean;
   setPromptBytes(bytes: number) { this.promptBytes = bytes; }
   async sample(final = false, now = Date.now()) {
     const at = new Date(now).toISOString();
@@ -37,12 +41,24 @@ export class LiveProgress {
     await this.tail.read(join(jobDir(this.job.id), 'run.log'), this.parser, at);
     if (final) this.parser.finish(at);
     if (this.observation) {
+      this.observationAtLineEnd = false;
       try {
         const latest = await readJob(this.job.id);
-        await this.observation.sample(join(jobDir(this.job.id), 'run.log'), {
+        const file = join(jobDir(this.job.id), 'run.log');
+        await this.observation.sample(file, {
           at: now, asleepMs: Math.round(sleptSeconds(latest.sleeps, this.observationStarted, now) * 1000),
         }, final);
-      } catch { this.observation.invalidate(); }
+        if (this.checkObservation && !final) {
+          const { bytesObserved } = this.observation.snapshot();
+          const fd = await open(file, 'r');
+          try {
+            // 数据还在追加或最后一条只有半截时，先等下一轮采集。
+            const byte = Buffer.alloc(1);
+            this.observationAtLineEnd = (await fd.stat()).size === bytesObserved && (bytesObserved === 0
+              || ((await fd.read(byte, 0, 1, bytesObserved - 1)).bytesRead === 1 && byte[0] === 10));
+          } finally { await fd.close(); }
+        }
+      } catch { if (!this.checkObservation) this.observation.invalidate(); }
     }
     this.sampledAt = at;
     if (this.parser.timing(undefined, at).toolSeconds !== previous.toolSeconds) this.dirty = true;
@@ -61,8 +77,13 @@ export class LiveProgress {
     job.dispatchTrace = this.parser.trace(this.promptBytes ?? job.dispatchTrace?.promptBytes);
     if (this.files !== undefined) job.changedFiles = this.files;
   }
-  // 只供只读诊断；旧看管/持久化不消费候选阈值，不保存会话盐。
-  observationSnapshot() { return this.observation?.snapshot() ?? null; }
+  // 只读观察，工具标识和会话盐不落盘。
+  observationSnapshot() {
+    const snapshot = this.observation?.snapshot();
+    if (!snapshot) return null;
+    if (this.checkObservation && !snapshot.ended && !this.observationAtLineEnd) snapshot.backlog = true;
+    return snapshot;
+  }
   async persist(now?: number) {
     if ((now ?? Date.now()) - this.lastWrite < 5000 || (!this.dirty && this.savedRevision === this.parser.revision)) return false;
     await updateJob(this.job.id, j => this.apply(j));

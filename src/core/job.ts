@@ -6,6 +6,7 @@ import { readJson, writeJson, withLock, alive, hasCode } from './fsx.ts';
 import { isWho } from './roster.ts';
 import type { Who } from './roster.ts';
 import type { RoundRecord } from './team.ts';
+import type { GuardReason } from './execution-guard.ts';
 export type { Who };
 export type State = 'queued' | 'running' | 'done' | 'failed' | 'stopped' | 'lost';
 export type Usage = { read: number; cached: number; out: number; cacheWrite?: number; costUsd?: number };
@@ -16,6 +17,19 @@ export type Command = { file: string; args: string[]; env: Record<string, string
 export type Activity = { at: string; kind: 'cmd' | 'edit' | 'read' | 'say'; text: string };
 // 每一步的时间（看管进程边读边记）：steps 是调用工具的步数，toolSeconds 是工具在跑的时间（重叠的只算一次，扣掉休眠）。
 export type Timing = { steps: number; toolSeconds: number };
+export type CursorStallWarning = {
+  round: number;
+  reason: GuardReason;
+  at: string; // 首次发出警告的时间，ISO 格式。
+  awakeMs: number; // 发出警告时该条件已持续的清醒毫秒数。
+  finalAwakeMs?: number; // 最后可证实的持续时长（清醒毫秒）；旧记录回退到 awakeMs。
+  result: 'warning' | 'recovered' | 'unconfirmed' | 'stop-requested' | 'stopped';
+};
+export type CursorStallStop = {
+  round: number; reason: Exclude<GuardReason, 'repeated-read'>; at: string;
+  finalAwakeMs?: number; // 写停手意图时观察到的持续时长（清醒毫秒）。
+  patchArchived?: true; // runner 确认本轮 diff.patch 已保存后才置位。
+};
 // 派活链路校正日志。requestLowerBound 不是供应商账单请求数：Codex 只公开一轮总用量，
 // 只确认有 turn.started 时至少启动过一轮；工具完成数不能作为模型请求下界。
 export type DispatchTrace = {
@@ -71,6 +85,10 @@ export type Job = {
   termination?: 'manual' | 'stalled' | 'timed_out' | 'process_error';
   // 停滞预警快照：达到停滞门槛时写一次；宽限期内有新活动或日志增长就删掉；宽限结束仍未恢复才停止。有界收尾的证据之一。
   stallWarning?: { at: string; signalAt: string; logBytes: number };
+  // 平台写入，按 round 归属。最多保留 32 条，优先保留当前警告；truncated 是累计截断条数。
+  cursorStall?: { history: CursorStallWarning[]; truncated: number };
+  // 先于发送停止信号保存。本轮结束前可读；续轮时按 round 忽略旧值。
+  cursorStallStop?: CursorStallStop;
   // 派活时的联网快照；缺省就是关，之后的设置变更不影响本任务。
   network?: true;
   // 自动清理旧日志后记下：什么时候、腾出多少字节、移走了哪些文件（相对任务目录）。
@@ -101,6 +119,34 @@ export type Job = {
 export type Batch = { id: string; kind: string; title: string; summary: string; started: string; base: string; jobs: string[] };
 export const active = (job: Job) => job.state === 'queued' || job.state === 'running';
 export const readJob = (id: string): Promise<Job> => readJson(join(jobDir(id), 'job.json'));
+export function readCursorStallRecord(job: Job) {
+  const round = job.resume?.round ?? 1;
+  const { history: stored = [], truncated = 0 } = job.cursorStall ?? {};
+  const history = stored.map((entry): CursorStallWarning => {
+    const result = entry.result === 'warning' && (job.state !== 'running' || entry.round !== round)
+      ? 'unconfirmed' : entry.result;
+    return result === 'warning' ? entry : { ...entry, result, finalAwakeMs: entry.finalAwakeMs ?? entry.awakeMs };
+  });
+  const stop = job.cursorStallStop;
+  return {
+    round, history, truncated,
+    current: history.filter(row => row.result === 'warning'),
+    stop: job.stopRequested && stop?.round === round
+      && (stop.reason === 'first-event-wait' || stop.reason === 'unfinished-read') ? stop : null,
+  };
+}
+// 调用者持有任务锁。退出时只能关闭记录，恢复必须由仍在运行时的可信观察证实。
+export function finishCursorStallRecord(job: Job, stopped: boolean, observed?: Partial<Record<GuardReason, number>>) {
+  for (const entry of job.cursorStall?.history ?? []) {
+    if (entry.round !== (job.resume?.round ?? 1)) continue;
+    if (entry.result === 'warning') {
+      const duration = observed?.[entry.reason];
+      if (duration !== undefined) entry.finalAwakeMs = duration;
+      entry.result = 'unconfirmed';
+    }
+    else if (entry.result === 'stop-requested' && stopped) entry.result = 'stopped';
+  }
+}
 export async function createJob(job: Job) {
   await withLock(jobDir(job.id), async () => {
     try { await readJob(job.id); throw new Error(`任务 ${job.id} 已存在，请重新派发。`); }
@@ -147,14 +193,21 @@ export function interruption(job: Job, isAlive = alive): { state: State; error?:
     return job.stopRequested ? { state: 'stopped' } : { state: 'failed', error: '派发进程在启动前退出了。请先 stop 收尾准备进程，再 clean 并重新派发。' };
   }
   if (job.state === 'running' && !isAlive(job.pid, job.pidSince)) {
+    if (readCursorStallRecord(job).stop) {
+      return { state: 'lost', error: 'Cursor 已记录试行停手意图，但看管进程失联。请负责人先核对残留进程，再检查日志、报告和副本。' };
+    }
     return job.stopRequested ? { state: 'stopped' } : { state: 'lost', error: '看管进程已经不在。请检查日志，停止残留选手后再收集或清理。' };
   }
 }
-export async function reconcile(job: Job) {
+export async function reconcile(job: Job, options?: { cursorTrialOnly?: true }) {
+  const trial = options?.cursorTrialOnly ? readCursorStallRecord(job).stop : null;
+  if (options?.cursorTrialOnly && (job.state !== 'running' || !trial)) return job;
   if (!interruption(job)) return job;
   return updateJob(job.id, current => {
+    if (trial && (current.id !== job.id || current.state !== 'running' || readCursorStallRecord(current).stop?.round !== trial.round)) return;
     const interrupted = interruption(current);
     if (interrupted) {
+      finishCursorStallRecord(current, false);
       // 主人 stop 之后看管/派发进程已经不在、由这里修正成 stopped 的，同样是手动停止：补上结构化终止原因（不覆盖已写下的）。
       if (interrupted.state === 'stopped') current.termination ??= 'manual';
       finish(current, interrupted.state, interrupted.error);

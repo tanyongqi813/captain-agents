@@ -90,6 +90,7 @@ export const spec = (who: Who): Spec => roster[who];
 export const isolations = [...new Set(whos.map(who => spec(who).isolation))] as Isolation[];
 export const isolationOf = (who: Who): Isolation => spec(who).isolation;
 export const vendorOf = (who: Who): Vendor => spec(who).vendor ?? spec(who).isolation;
+export const isLeadWho = (who: unknown): who is Who => isWho(who) && ['codex', 'claude'].includes(vendorOf(who));
 export const vendors = [...new Set(whos.map(vendorOf))] as Vendor[];
 export const allowedEfforts = (who: Who): Effort[] => spec(who).efforts.filter(e => floor.efforts.includes(e));
 export const supportsFast = (who: Who) => spec(who).fast !== null;

@@ -2,8 +2,9 @@ import { open, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { readReport } from './wake.ts';
 import { hasCode } from './fsx.ts';
-import { readJob } from './job.ts';
+import { readCursorStallRecord, readJob, reconcile } from './job.ts';
 import type { Job } from './job.ts';
+import { samePath } from './platform.ts';
 import { jobDir, paths } from './paths.ts';
 import { readTaskPlan } from './task-plan.ts';
 import { changedFiles, git } from './worktree.ts';
@@ -11,7 +12,7 @@ import {
   aiAttempts, canContinue, canRetry, diagnosesLeft, diagnosesOf, MAX_CONTINUES_PER_NODE, MAX_RETRIES_PER_NODE,
   readAutopilot,
 } from './autopilot.ts';
-import type { AutopilotRun } from './autopilot.ts';
+import type { AutopilotAction, AutopilotRun } from './autopilot.ts';
 import { quotaSignal } from './autopilot-diagnosis.ts';
 import type { DiagnosisCause } from './autopilot-diagnosis.ts';
 import { captureAutopilotPatch } from './autopilot-worktree.ts';
@@ -35,16 +36,33 @@ export const findInJobs: NonNullable<AutopilotDeps['find']> = async (_run, actio
 };
 
 export const inspectJobs: NonNullable<AutopilotDeps['inspect']> = async jobs => {
-  let failed = false;
+  let failed = false, running = false;
   for (const id of jobs) {
     let job: Job;
-    try { job = await readJob(id); }
-    catch (error) { if (hasCode(error, 'ENOENT')) { failed = true; continue; } throw error; }
-    if (job.state === 'queued' || job.state === 'running') return 'running';
+    try {
+      job = await readJob(id);
+      if (job.id === id) job = await reconcile(job, { cursorTrialOnly: true });
+    }
+    catch (error) {
+      if (!hasCode(error, 'ENOENT') && !(error instanceof SyntaxError)) throw error;
+      failed = true;
+      continue;
+    }
+    if (job.state === 'queued' || job.state === 'running') running = true;
     if (job.state !== 'done') failed = true;
   }
-  return failed ? 'failed' : 'done';
+  return running ? 'running' : failed ? 'failed' : 'done';
 };
+
+export function belongsToAction(job: Job, id: string, run: AutopilotRun, action: AutopilotAction) {
+  return job.id === id && job.autopilot?.run === run.id && job.autopilot.token === action.token
+    && job.project === run.project && typeof job.repo === 'string' && samePath(job.repo, run.repo);
+}
+
+export function cursorTrialLostNote(job: Job) {
+  const stop = job.state === 'lost' && readCursorStallRecord(job).stop;
+  if (stop) return `Cursor 试行停手：任务 ${job.id} 第 ${stop.round} 轮看管进程失联，请先核对残留进程，再检查日志、报告和副本。`;
+}
 
 // 一件活"当前这一轮"的用量。续轮开始时 resumeMember 会清空 job.usage（wake.ts），所以 job.usage 只是这一轮的；
 // 归过档的（foldRounds）取轮到的那条记录。两种写法都认，但绝不把上一轮的用量算第二遍（评审第 4 条）。
@@ -188,6 +206,14 @@ export const diagnoseByJobs: NonNullable<AutopilotDeps['diagnose']> = async jobs
     catch (error) {
       if (hasCode(error, 'ENOENT')) return { state: 'failed', kind: 'crashed' };
       throw error;
+    }
+    if (readCursorStallRecord(job).stop) {
+      const run = job.autopilot && await readAutopilot(job.autopilot.run).catch(() => null);
+      const action = run?.action;
+      if (!run || action?.phase !== 'diagnose' || !action.jobs?.includes(id) || !belongsToAction(job, id, run, action)
+        || job.mode !== 'read-only' || job.autopilotRole) return { state: 'failed', kind: 'crashed' };
+      job = await reconcile(job, { cursorTrialOnly: true });
+      if (cursorTrialLostNote(job)) return { state: 'failed', kind: 'crashed' };
     }
     if (job.state === 'queued' || job.state === 'running') return { state: 'running' };
     if (job.state !== 'done') {

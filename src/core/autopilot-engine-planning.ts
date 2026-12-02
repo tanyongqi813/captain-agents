@@ -14,7 +14,7 @@ import { currentLeadCapsule, assertLeadOrigin } from './lead-runtime.ts';
 import { assertAutopilotWorktree, captureAutopilotPatch, readAutopilotPatch } from './autopilot-worktree.ts';
 import type { AutopilotDeps } from './autopilot-engine-types.ts';
 import { selectOf, depsOf } from './autopilot-engine-services.ts';
-import { inspectJobs } from './autopilot-engine-evidence.ts';
+import { cursorTrialLostNote, inspectJobs } from './autopilot-engine-evidence.ts';
 import { ACTION_LOCK_WAIT_MS, exhaust, recordUsage, settle } from './autopilot-engine-actions.ts';
 
 // 只消费显式离线预留。starting无证据不能推断从未启动：保守停止，绝不重发。
@@ -226,8 +226,11 @@ async function startPlanningActionLocked(run: AutopilotRun, action: AutopilotAct
   });
   const state = await inspectJobs(jobs);
   if (state === 'running') return 'waiting';
+  const cold = state === 'failed' ? (await Promise.all(jobs.map(readJob))).map(cursorTrialLostNote).find(Boolean) : undefined;
   let patch: string | undefined;
-  try { patch = await captureAutopilotPatch(await readAutopilot(run.id), 'writer'); } catch { /* 原成果保留，不能声称已核对 */ }
+  if (!cold) {
+    try { patch = await captureAutopilotPatch(await readAutopilot(run.id), 'writer'); } catch { /* 原成果保留，不能声称已核对 */ }
+  }
   const usage = await depsOf(deps).usage(jobs).catch(() => undefined);
   const finished = await readAutopilot(run.id);
   const recover = recoveryEnabled && resumeEnabled && fallbackEnabled
@@ -244,6 +247,12 @@ async function startPlanningActionLocked(run: AutopilotRun, action: AutopilotAct
     }
     recordUsage(r, action, usage);
     const node = r.nodes.find(n => n.id === action.node)!;
+    if (cold) {
+      attempt.note = cold;
+      node.state = 'failed';
+      advance(r, { kind: 'blocked', note: cold });
+      return;
+    }
     if (recover && canRetry(r, action.node) && !dispatchBudget(r)) {
       const at = new Date().toISOString(), token = newToken();
       node.retries++; node.attempts++; node.state = 'running'; r.attemptCount++;
@@ -261,6 +270,7 @@ async function startPlanningActionLocked(run: AutopilotRun, action: AutopilotAct
       : state === 'done' ? '离线规划执行完成，成果快照与任务记录已保存，尚未接受；未启动下一轮。'
         : '离线规划执行失败，成果快照与任务记录已保存；未重派或启动下一轮。' });
   });
+  if (cold) return 'ended';
   await projectClaimLease(run, { ...action, planning: { ...p, stage: 'started' } }, 'ended', jobs);
   return restarted || normal && state === 'done' && !!patch ? 'acted' : 'ended';
 }
