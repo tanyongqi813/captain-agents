@@ -8,6 +8,7 @@ import { autopilotDir, autopilotsDir, registryLockDir, runFile } from './autopil
 import { WHO_SHAPE, isActiveState } from './autopilot-types.ts';
 import type { AutopilotRun, AutopilotStartOptions } from './autopilot-types.ts';
 import { policyOf } from './autopilot-budget.ts';
+import { checkListed, listedProviders } from './listed.ts';
 
 type StoreDependencies = {
   parseRun: (value: unknown, id: string) => AutopilotRun;
@@ -111,21 +112,35 @@ export function makeAutopilotStore({
     if (options.who.some(item => typeof item !== 'string' || item.length > 100)) throw new Error('选手写法不对，请写成 选手:强度[:fast]。');
     if (options.ro !== undefined && typeof options.ro !== 'boolean') throw new Error('--ro 只能表示只读，不能带值。');
     if (options.leadReview !== undefined && typeof options.leadReview !== 'boolean') throw new Error('负责人协议开关只能是布尔值。');
-    if (options.leadReview && (!options.reviewer || !trustedLead(options.reviewer))) throw new Error('新负责人协议必须显式选择受信的 Codex 负责人，不能用其他执行者代替。');
-    if (options.reviewer !== undefined && (typeof options.reviewer !== 'string' || !WHO_SHAPE.test(options.reviewer)
-      || options.who.length !== 1 || options.ro || selection(options.reviewer).who === selection(options.who[0]).who)) {
+    const settings = await readSettings();
+    const useDefault = options.leadReview && options.reviewer === undefined;
+    const reviewer = useDefault ? settings.defaultLead ?? undefined : options.reviewer;
+    if (options.leadReview) {
+      if (useDefault && reviewer === undefined) throw new Error('还未设置缺省自动负责人，请用 --lead 指定受信负责人。');
+      try {
+        if (typeof reviewer !== 'string' || !WHO_SHAPE.test(reviewer) || !trustedLead(reviewer)) throw new Error('自动负责人须选用受信的 Codex 或 Claude Code 选手及强度。');
+        const lead = selection(reviewer);
+        checkChoice(settings.workers, lead);
+        checkListed(await listedProviders(), [lead]);
+      } catch (error) {
+        if (useDefault) throw new Error('缺省自动负责人已不可用，请在设置里重新选，或用 --lead 指定');
+        throw new Error(`${error instanceof Error ? error.message : String(error)} 请用 xagents workers 查看当前可用型号和强度。`);
+      }
+    }
+    if (reviewer !== undefined && (typeof reviewer !== 'string' || !WHO_SHAPE.test(reviewer)
+      || options.who.length !== 1 || options.ro || selection(reviewer).who === selection(options.who[0]).who)) {
       throw new Error('自动审查闭环必须明确选择一位可写执行者和另一位只读审查者。');
     }
 
     let writerOrder: string[] | undefined;
     if (options.fallbackWriters !== undefined) {
       const fallback = options.fallbackWriters;
-      if (!options.leadReview || !options.reviewer || options.who.length !== 1 || options.ro || !Array.isArray(fallback) || !fallback.length || fallback.length > 5
+      if (!options.leadReview || !reviewer || options.who.length !== 1 || options.ro || !Array.isArray(fallback) || !fallback.length || fallback.length > 5
         || fallback.some(w=>typeof w!=='string'||!WHO_SHAPE.test(w))) throw new Error('有序回退需要明确负责人、独立审查者和1–5个候选写手。');
       writerOrder = [options.who[0],...fallback];
       const choices = writerOrder.map(selection);
       const identities = choices.map(w=>JSON.stringify([w.who,w.effort,!!w.fast]));
-      if (new Set(identities).size !== identities.length || choices.some(w=>w.who===selection(options.reviewer!).who)) throw new Error('候选写手不得重复或兼任独立审查者。');
+      if (new Set(identities).size !== identities.length || choices.some(w=>w.who===selection(reviewer).who)) throw new Error('候选写手不得重复或兼任独立审查者。');
     }
 
     const project = await findProject(projectName).catch(error => {
@@ -133,7 +148,6 @@ export function makeAutopilotStore({
       if (hasCode(error, 'ENOENT')) throw new Error(`没有登记叫 ${projectName} 的项目，请先运行 xagents project add。`);
       throw error;
     });
-    const settings = await readSettings();
     if (options.expectedNetwork !== undefined && (typeof options.expectedNetwork !== 'boolean' || options.expectedNetwork !== settings.networkAllowed)) throw new Error('联网设置已经变化，请重新确认后启动。');
     if (writerOrder && settings.networkAllowed) throw new Error('联网时不开放自动换人，请关闭网络后重新确认。');
     for (const writer of writerOrder ?? []) checkChoice(settings.workers, selection(writer));
@@ -141,7 +155,7 @@ export function makeAutopilotStore({
     // 选手范围必须在 roster 与主人策略之内（收窄可以，放宽不行）；真正的派活还会再校验一次。
     const choices = options.who.map(item => selection(item));
     for (const choice of choices) checkChoice(settings.workers, choice);
-    if (options.reviewer) checkChoice(settings.workers, selection(options.reviewer));
+    if (reviewer && !options.leadReview) checkChoice(settings.workers, selection(reviewer));
     // 权威校验：重新读项目的任务规划，只有 TASK-006 判定为可执行的任务才能启动。
     const { task, capsule } = await readyTask(project.name, options.taskId);
     if (options.offlineQueue && options.offlineQueue.source !== capsule.fingerprint) throw new Error('离线预留来源已变化。');
@@ -171,8 +185,8 @@ export function makeAutopilotStore({
         attemptCount: 0, nodeCount: 1,
         nodes: [{ id: task.id, depth: 0, state: 'pending', attempts: 0, continues: 0, retries: 0 }],
         attempts: [],
-        ...(options.reviewer ? { flow: { version: options.leadReview ? 2 as const : 1 as const, reviewer: options.reviewer,
-          ...(options.leadReview ? { lead: makeLeadRuntime(capsule, options.reviewer) } : {}),
+        ...(reviewer ? { flow: { version: options.leadReview ? 2 as const : 1 as const, reviewer,
+          ...(options.leadReview ? { lead: makeLeadRuntime(capsule, reviewer) } : {}),
           accepted: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', reviews: [] } } : {}),
       };
       assertRun(JSON.parse(JSON.stringify(run)), id, `无人看守 ${id} 这次要写进去的登记不对`);

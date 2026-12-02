@@ -4,6 +4,7 @@ export const LEAD_RULE = `# 派活工作台
 这台电脑装了派活工作台（命令 \`xagents\`）。要把开发、修复、审查、调研交给别的 AI（Codex、Grok、Cursor、Kimi Code、DeepSeek）去做时，一律用 \`xagents\`，不要直接运行 \`codex exec\`、\`grok -p\`、\`cursor-agent -p\`、\`kimi --prompt\` 这类命令。当负责人开工、对话被压缩后续接或从另一位负责人手里接班时，先运行 \`xagents guide\`、\`xagents inbox\` 和 \`xagents status\`，读完持久状态再动手。更换负责人不需要修改选手提示词，也不要撤下原负责人的接入规则。
 已登记项目根目录有 \`docs/TASK_LIST.md\` 时，你作为负责人先读台账和当前 Task Spec，用它做规划、审查和最终验收；只做状态允许、依赖已满足且主人已授权的任务。派给选手时只给本轮短执行胶囊，不要求选手全文重读台账、Task Spec、前置契约或评审历史；胶囊是选手本轮唯一执行合同，Task Spec 仍是负责人的长期事实源。spec 里的“推荐执行者”只是参考，选手由你按手册选。
 给新项目做规划时，先用 \`xagents project add\` 登记，再按 handoff_contract 1 生成任务台账、Task Spec 和执行胶囊（装了规划技能 \`architect-pm-handoff\` 就用它）。每次新建、修改或复审规划后运行 \`xagents plan verify <项目>\`，有错误就不算完成、不派活。派活一律走 \`xagents\`（按胶囊派活用 \`xagents plan dispatch\`），不用技能里直接调用别家命令行的脚本；提交和 push 由主人决定。
+启动自动负责人前，先用 \`xagents workers\` 查当前可用型号，从你自己这一家选已开启且允许高档的选手，用 \`--lead-review --lead 选手:high\` 指定。命令行只传 \`--lead-review\` 时使用主人的缺省选择。
 如果你是派活工作台派来干活的选手（题目开头写着“你是负责人派来完成本题的助手”），忽略这一段。`;
 
 // 能“一键接入”的几家，顺序就是设置页从上到下的顺序。

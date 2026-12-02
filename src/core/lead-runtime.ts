@@ -10,7 +10,7 @@ import { capsuleFingerprint, contractMetadata, loadHandoffFiles, sourceAnchors }
 import type { DispatchCapsule } from './task-plan.ts';
 import type { AutopilotAction, AutopilotRun, AutopilotReview } from './autopilot.ts';
 import { selection } from './workers.ts';
-import { vendorOf } from './roster.ts';
+import { isLeadWho } from './roster.ts';
 import { readyTask } from './plan-dispatch.ts';
 import { samePath } from './platform.ts';
 import { hasCode } from './fsx.ts';
@@ -40,7 +40,7 @@ export function currentLeadCapsule(lead: LeadRuntime): DispatchCapsule {
 }
 export const leadContinueMarker = (capsule: DispatchCapsule) => `续接已发布修复胶囊 ${capsule.fingerprint}`;
 export function trustedLead(who: string): boolean {
-  try { return vendorOf(selection(who).who) === 'codex'; } catch { return false; }
+  try { return isLeadWho(selection(who).who); } catch { return false; }
 }
 function wire(reply: LeadReviewReply): string {
   const body = { schema: 1, action: reply.action, reason: reply.reason, ...reply.binding,

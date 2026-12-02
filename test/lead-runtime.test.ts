@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { spawn } from 'node:child_process';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, readFile, realpath, writeFile, readdir } from 'node:fs/promises';
+import { access, mkdir, readFile, realpath, rename, writeFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { context, until, upgradeAutopilotFixture, exec } from './helpers.ts';
 import { ensureHome } from '../src/core/paths.ts';
@@ -15,11 +15,14 @@ import { readJob, updateJob } from '../src/core/job.ts';
 import { jobDir } from '../src/core/paths.ts';
 import { capsuleFingerprint } from '../src/core/task-plan.ts';
 import { LEAD_EVIDENCE_OPEN, LEAD_EVIDENCE_CLOSE, LEAD_REVIEW_OPEN, LEAD_REVIEW_CLOSE } from '../src/core/lead-review.ts';
-import { readSettings, writeSettings, setNetworkAllowed } from '../src/core/settings.ts';
+import { readSettings, writeSettings, setNetworkAllowed, keepModels } from '../src/core/settings.ts';
 import { publishLeadCorrection } from '../src/core/lead-capsule.ts';
 import { makeLeadDecision, consumeOfflineLeadCorrection, leadPacket, currentLeadCapsule } from '../src/core/lead-runtime.ts';
 import { alive } from '../src/core/platform.ts';
 import { selection } from '../src/core/workers.ts';
+import { spec } from '../src/core/roster.ts';
+import { writeClaudeCredentials } from '../src/core/claude-credentials.ts';
+import { stop as stopJob } from '../src/core/commands.ts';
 import { consumeOwnerNotices, readOwnerNotices } from '../src/core/owner-notifications.ts';
 import { captureAutopilotPatch } from '../src/core/autopilot-worktree.ts';
 import { preparePlanningSnapshot } from '../src/core/plan-dispatch.ts';
@@ -40,8 +43,9 @@ test('快照尺寸：转义后超限先拒绝，可接受正文冷重读一致',
 // 全流程真实子进程，唯一模型通道是临时文件中的离线假选手。
 const worker = `import {readFileSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
-const args=process.argv.slice(2), final=args[args.indexOf('-o')+1], dir=dirname(final);
-const prompt=readFileSync(0,'utf8'), job=JSON.parse(readFileSync(join(dir,'job.json'),'utf8'));
+const args=process.argv.slice(2), claude=args[args.indexOf('--output-format')+1]==='json';
+const final=args[args.indexOf('-o')+1], dir=dirname(claude?process.env.CLAUDE_CODE_TMPDIR:final);
+const prompt=claude?args[args.indexOf('-p')+1]:readFileSync(0,'utf8'), job=JSON.parse(readFileSync(join(dir,'job.json'),'utf8'));
 writeFileSync(join(dir,'observed-prompt.md'),prompt);
 let report='outcome: completed\\nverification: fake-only';
 if(job.autopilotRole==='reviewer'){
@@ -53,15 +57,20 @@ if(job.autopilotRole==='reviewer'){
  if(action==='stale'){body.action='accept';body.candidate='b'.repeat(64);}
  report=action==='legacy'?'## 结论\\n通过':'<<<XAGENTS-LEAD-REVIEW>>>\\n'+JSON.stringify(body)+'\\n<<<XAGENTS-LEAD-END>>>';
 }else if(process.env.XA_LEAD_NO_CHANGE!=='1'){writeFileSync(join(process.cwd(),'base.txt'),'已完成本轮修改\\n');}
-console.log(JSON.stringify({type:'thread.started',thread_id:'fake-lead-session'}));
-writeFileSync(final,report);
-console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:100,cached_input_tokens:60,output_tokens:12}}));
+if(claude){
+ console.log(JSON.stringify({result:report,session_id:'fake-claude-lead',is_error:false,usage:{input_tokens:40,cache_read_input_tokens:60,output_tokens:12}}));
+}else{
+ console.log(JSON.stringify({type:'thread.started',thread_id:'fake-lead-session'}));
+ writeFileSync(final,report);
+ console.log(JSON.stringify({type:'turn.completed',usage:{input_tokens:100,cached_input_tokens:60,output_tokens:12}}));
+}
+if(job.autopilotRole==='reviewer'&&process.env.XA_LEAD_REVIEW_PAUSE==='1')setInterval(()=>{},1000);
 if(job.autopilotRole==='writer'&&process.env.XA_LEAD_WRITER_FAIL==='1')process.exitCode=1;
 if(job.autopilotRole==='reviewer'&&process.env.XA_LEAD_REVIEW_FAIL==='1')process.exitCode=1;
 `;
-async function world(t: TestContext, options: { action?: string; writerFail?: boolean; writerNoChange?: boolean; reviewerFail?: boolean; verify?: string[]; lead?: boolean; policy?: string; canonical?: boolean; fallbackWriters?:string[]; splitFiles?:boolean } = {}) {
+async function world(t: TestContext, options: { action?: string; writerFail?: boolean; writerNoChange?: boolean; reviewerFail?: boolean; reviewerPause?: boolean; reviewer?: string; verify?: string[]; lead?: boolean; policy?: string; canonical?: boolean; fallbackWriters?:string[]; splitFiles?:boolean } = {}) {
   const c = await context(t), fake = join(c.temp, 'lead-worker.mjs'); await writeFile(fake, worker);
-  const env: NodeJS.ProcessEnv = { ...c.env, XAGENTS_FAKE_WORKER: fake, XA_LEAD_ACTION: options.action ?? 'accept', XA_LEAD_WRITER_FAIL: options.writerFail ? '1' : '0', XA_LEAD_REVIEW_FAIL: options.reviewerFail ? '1' : '0', XA_LEAD_NO_CHANGE: options.writerNoChange ? '1' : '0' };
+  const env: NodeJS.ProcessEnv = { ...c.env, XAGENTS_FAKE_WORKER: fake, XA_LEAD_ACTION: options.action ?? 'accept', XA_LEAD_WRITER_FAIL: options.writerFail ? '1' : '0', XA_LEAD_REVIEW_FAIL: options.reviewerFail ? '1' : '0', XA_LEAD_NO_CHANGE: options.writerNoChange ? '1' : '0', XA_LEAD_REVIEW_PAUSE: options.reviewerPause ? '1' : '0' };
   const names = Object.keys(env).filter(k => process.env[k] !== env[k]);
   const saved = new Map(names.map(k => [k, process.env[k]]));
   for (const k of names) if (env[k] === undefined) delete process.env[k]; else process.env[k] = env[k];
@@ -83,7 +92,11 @@ async function world(t: TestContext, options: { action?: string; writerFail?: bo
   await c.git(['add', '.']); await c.git(['commit', '-m', 'offline lead fixture']);
   const head = await c.git(['rev-parse', 'HEAD']);
   await addProject('demo', c.repo, { worktreeRoot: '.worktrees', verify: options.verify ?? ['node -e "process.exit(0)"'] });
-  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-001', who: ['codex:high'], reviewer: 'codex-luna:high', leadReview: options.lead !== false, policy: options.policy ?? 'long', ...(options.fallbackWriters?{fallbackWriters:options.fallbackWriters}:{}) });
+  if (options.reviewer === 'claude-opus:high') {
+    await writeClaudeCredentials({ schema: 1, mode: 'api_key', token: 'offline-claude-fixture' });
+    await writeSettings({ workers: { 'claude-opus': { enabled: true, efforts: ['high'], fast: false } } });
+  }
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-001', who: ['codex:high'], reviewer: options.reviewer ?? 'codex-luna:high', leadReview: options.lead !== false, policy: options.policy ?? 'long', ...(options.fallbackWriters?{fallbackWriters:options.fallbackWriters}:{}) });
   return { ...c, env, run, cap:actualCap, capsulePath, head };
 }
 async function next(id: string, deps: AutopilotDeps = {}) {
@@ -993,6 +1006,7 @@ test('负责人运行：未提交的 Capsule 在登记及创建副本之前拒�
 
 test('负责人运行 CLI：公开显式开关可启动完整离线闭环，缺少负责人不能启动', async t => {
   const c = await world(t); await stopAutopilot(c.run.id);
+  await writeSettings({ defaultLead: null });
   const bad = await c.cli(['autopilot', 'start', 'TASK-001', '--project', 'demo', '--who', 'codex:high', '--lead-review'], c.env);
   assert.equal(bad.code, 1); assert.match(bad.stderr, /受信/);
   const result = await c.cli(['autopilot', 'start', 'TASK-001', '--project', 'demo', '--who', 'codex:high', '--reviewer', 'codex-luna:high', '--lead-review', '--policy', 'short'], c.env);
@@ -1000,6 +1014,208 @@ test('负责人运行 CLI：公开显式开关可启动完整离线闭环，缺�
   const id = /无人看守：([^\s]+)/.exec(result.stdout)![1];
   const done = await until(() => readAutopilot(id), run => ['completed', 'needs_owner'].includes(run.state), 30_000);
   assert.equal(done.state, 'completed', done.reason); assert.equal(done.flow!.version, 2);
+});
+
+const automaticStart = ['autopilot', 'start', 'TASK-001', '--project', 'demo', '--who', 'codex:high'];
+const defaultUnavailable = /缺省自动负责人已不可用，请在设置里重新选，或用 --lead 指定/;
+async function cacheCodexModels(home: string, models: string[], error?: string) {
+  const at = new Date().toISOString();
+  await writeFile(join(home, 'cache', 'models.json'), JSON.stringify({ at, channels: { codex: {
+    at, error, models: models.map(model => ({ model, shown: model, efforts: ['high'], fast: false })),
+  } } }));
+}
+
+test('自动负责人：新旧缺项、空值和坏字段，缺省和显式 CLI 都能冻结可用选择', async t => {
+  const c = await world(t); await stopAutopilot(c.run.id);
+  const file = join(c.home, 'config.json');
+  const initial = 'codex-6-2-sol:high';
+  await assert.rejects(access(file), { code: 'ENOENT' });
+  assert.equal((await readSettings()).defaultLead, initial);
+  const missing = await c.cli([...automaticStart, '--lead-review'], c.env);
+  assert.equal(missing.code, 1); assert.match(missing.stderr, defaultUnavailable);
+  await writeSettings({ keepAwake: false });
+  assert.equal(Object.hasOwn(JSON.parse(await readFile(file, 'utf8')), 'defaultLead'), false);
+  assert.equal((await readSettings()).defaultLead, initial);
+  const old = JSON.parse(await readFile(file, 'utf8'));
+  for (const unavailable of [null, { who: 'codex-luna', effort: 'high' }, 'codex-luna:max']) {
+    await writeFile(file, JSON.stringify({ ...old, defaultLead: unavailable }));
+    assert.equal((await readSettings()).defaultLead, null);
+    const bad = await c.cli([...automaticStart, '--lead-review'], c.env);
+    assert.equal(bad.code, 1); assert.match(bad.stderr, /还未设置缺省自动负责人.*--lead/);
+    await writeSettings({ notifications: false });
+    assert.deepEqual(JSON.parse(await readFile(file, 'utf8')).defaultLead, unavailable);
+  }
+  for (const defaultLead of ['deepseek:high', 'missing:high', 'codex-luna:max']) {
+    await assert.rejects(writeSettings({ defaultLead }), /缺省自动负责人/);
+  }
+  await writeSettings({ defaultLead: null });
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).defaultLead, null);
+  assert.deepEqual(await c.jobs(), []);
+
+  await writeFile(file, JSON.stringify(old));
+  const models = [spec('codex').model, spec('codex-luna').model, 'gpt-6.2-sol'];
+  await cacheCodexModels(c.home, models);
+  await keepModels('codex', models);
+  const launch = async (args: string[], authority: string) => {
+    const result = await c.cli([...automaticStart, ...args], c.env);
+    assert.equal(result.code, 0, result.stderr);
+    const id = /无人看守：([^\s]+)/.exec(result.stdout)![1];
+    const done = await until(() => readAutopilot(id), run => ['completed', 'needs_owner'].includes(run.state), 30_000);
+    assert.equal(done.state, 'completed', done.reason);
+    assert.equal(done.flow!.lead!.authority, authority);
+    return done;
+  };
+  const first = await launch(['--lead-review'], initial);
+  await writeSettings({ defaultLead: 'codex-luna:medium' });
+  assert.equal((await readSettings()).defaultLead, 'codex-luna:medium');
+  const explicit = await launch(['--lead-review', '--lead', 'codex-luna:xhigh'], 'codex-luna:xhigh');
+  // 查询失败时，仍用主人保存的型号与强度启动下一次。
+  await cacheCodexModels(c.home, [], '离线查询失败');
+  await launch(['--lead-review'], 'codex-luna:medium');
+  assert.equal((await readAutopilot(first.id)).flow!.lead!.authority, initial);
+  assert.equal((await readAutopilot(explicit.id)).flow!.lead!.authority, 'codex-luna:xhigh');
+  for (const [args, message] of [
+    [['--lead', 'codex-luna:high'], /--lead-review/],
+    [['--lead-review', '--lead', 'codex-luna:high', '--reviewer', initial], /--lead 和 --reviewer/],
+    [['--lead-review', '--lead', 'deepseek:high'], /受信.*xagents workers/],
+    [['--lead-review', '--lead', 'cursor-opus:high'], /受信.*xagents workers/],
+    [['--lead-review', '--lead', 'codex:high'], /另一位只读审查者/],
+  ] as const) {
+    const denied = await c.cli([...automaticStart, ...args], c.env);
+    assert.equal(denied.code, 1); assert.match(denied.stderr, message);
+  }
+  assert.equal((await c.jobs()).length, 6);
+});
+
+test('自动负责人：启动前拒绝下架、撤下、关闭和强度失效，保留原设置', async t => {
+  const c = await world(t); await stopAutopilot(c.run.id);
+  const file = join(c.home, 'config.json'), model = spec('codex').model;
+  await writeSettings({ defaultLead: 'codex-luna:high' });
+  const initial = await readFile(file, 'utf8');
+  const registered = await readdir(join(c.home, 'autopilots'));
+  for (const invalidate of [
+    () => cacheCodexModels(c.home, [model]),
+    () => keepModels('codex', [model]),
+    () => writeSettings({ workers: { 'codex-luna': { enabled: false, efforts: ['high'], fast: false } } }),
+    () => writeSettings({ workers: { 'codex-luna': { enabled: true, efforts: ['medium'], fast: false } } }),
+  ]) {
+    await writeFile(file, initial);
+    await cacheCodexModels(c.home, [], '离线查询失败');
+    await invalidate();
+    const before = await readFile(file, 'utf8');
+    const implicit = await c.cli([...automaticStart, '--lead-review'], c.env);
+    const explicit = await c.cli([...automaticStart, '--lead-review', '--lead', 'codex-luna:high'], c.env);
+    assert.equal(implicit.code, 1); assert.match(implicit.stderr, defaultUnavailable);
+    assert.equal(explicit.code, 1); assert.match(explicit.stderr, /xagents workers/);
+    assert.equal((await readSettings()).defaultLead, 'codex-luna:high');
+    assert.equal(await readFile(file, 'utf8'), before);
+    const workers = await c.cli(['workers'], c.env);
+    assert.equal(workers.code, 0, workers.stderr);
+    if (JSON.parse(await readFile(join(c.home, 'cache', 'models.json'), 'utf8')).channels.codex.error === undefined) {
+      assert.match(workers.stdout, /codex-luna[^\n]*已下架/);
+    } else assert.doesNotMatch(workers.stdout, /已下架/);
+  }
+  assert.deepEqual(await readdir(join(c.home, 'autopilots')), registered);
+  assert.deepEqual(await c.jobs(), []);
+});
+
+for (const mode of ['下架', '撤下', '关闭'] as const) test(`自动负责人：运行中${mode}时核对归属再停手，冷读保留通知与现场`, async t => {
+  const c = await world(t, { reviewerPause: true });
+  await next(c.run.id); await next(c.run.id); await stepAutopilot(c.run.id);
+  const before = await readAutopilot(c.run.id), id = before.action!.jobs![0];
+  const job = await until(() => readJob(id), row => row.state === 'running' && !!row.workerPid);
+  const writer = await readJob(before.attempts[0].jobs![0]);
+  const reportPath = join(jobDir(writer.id), 'report.md'), copyPath = join(writer.worktree, 'base.txt');
+  const report = await readFile(reportPath, 'utf8'), copy = await readFile(copyPath, 'utf8');
+  const foreign = `${id}-foreign`;
+  await writeSettings({ defaultLead: 'codex:medium' });
+  assert.equal(await stepAutopilot(before.id), 'waiting');
+  assert.equal((await readAutopilot(before.id)).flow!.lead!.authority, 'codex-luna:high');
+  await mkdir(jobDir(foreign));
+  await writeFile(join(jobDir(foreign), 'job.json'), JSON.stringify({ ...job, id: foreign,
+    pid: undefined, workerPid: undefined, setupPid: undefined, autopilot: { ...job.autopilot, run: 'other-run' } }));
+  await updateAutopilot(before.id, run => {
+    if (mode === '关闭') run.action!.jobs!.push(foreign);
+    else { delete run.action!.jobs; delete run.flow!.reviews.at(-1)!.jobs; }
+  });
+  if (mode === '下架') await cacheCodexModels(c.home, [spec('codex').model]);
+  if (mode === '撤下') await keepModels('codex', [spec('codex').model]);
+  if (mode === '关闭') await writeSettings({ workers: { 'codex-luna': { enabled: false, efforts: ['high'], fast: false } } });
+  const stopped: string[] = [];
+  const noStart = async () => { throw new Error('不可用时不得派活'); };
+  assert.equal(await stepAutopilot(before.id, {
+    start: noStart, flow: { startReview: noStart },
+    find: async (run, action) => [...(await findInJobs(run, action) ?? []), foreign],
+    stopJob: async jobId => { stopped.push(jobId); await stopJob(jobId); },
+  }), 'ended');
+  assert.deepEqual(stopped, [id]);
+  assert.equal((await readJob(id)).state, 'stopped');
+  // stop 会顺手核查失联记录，外来任务不能收到停止请求。
+  const foreignJob = await readJob(foreign);
+  assert.notEqual(foreignJob.state, 'stopped');
+  assert.equal(foreignJob.stopRequested, undefined);
+  const done = await readAutopilot(before.id);
+  assert.equal(done.state, 'needs_owner'); assert.match(done.reason!, /本次自动负责人 codex-luna:high 已不可用/);
+  assert.ok(done.ownerEvent); assert.equal(done.action, undefined);
+  assert.deepEqual(done.flow!.reviews[0].jobs, [id]);
+  assert.deepEqual(done.flow!.candidate, before.flow!.candidate);
+  assert.deepEqual(done.flow!.lead, before.flow!.lead);
+  assert.deepEqual(done.attempts, before.attempts);
+  assert.deepEqual(done.usage, before.usage);
+  assert.equal(aiAttempts(done), aiAttempts(before));
+  assert.equal(await readFile(reportPath, 'utf8'), report);
+  assert.equal(await readFile(copyPath, 'utf8'), copy);
+  await access(job.worktree);
+
+  const file = join(autopilotDir(done.id), 'run.json'), saved = await readFile(file, 'utf8');
+  const entry = new URL('../src/core/autopilot-engine.ts', import.meta.url).href;
+  const settings = new URL('../src/core/settings.ts', import.meta.url).href;
+  const cold = await exec(process.execPath, ['--input-type=module', '-e', `
+    import {stepAutopilot} from ${JSON.stringify(entry)};
+    import {readSettings} from ${JSON.stringify(settings)};
+    await readSettings();
+    const unexpected=async()=>{throw new Error('意外派活或停止')};
+    console.log(await stepAutopilot(${JSON.stringify(done.id)},{start:unexpected,stopJob:unexpected,flow:{startReview:unexpected}}));
+  `], c.repo, c.env);
+  assert.equal(cold.code, 0, cold.stderr); assert.equal(cold.stdout.trim(), 'ended');
+  assert.equal(await readFile(file, 'utf8'), saved);
+  const sent: string[] = [];
+  const notices = {
+    credentials: async () => ({ webhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/offline_fixture' }),
+    request: async (_url: string, body: string) => { sent.push(JSON.parse(body).content.text); return { status: 200, body: '{"code":0}' }; },
+  };
+  await consumeOwnerNotices(notices); await consumeOwnerNotices(notices);
+  const [notice, ...others] = await readOwnerNotices();
+  assert.deepEqual(others, []); assert.equal(notice.id, done.ownerEvent);
+  assert.equal(notice.run, done.id); assert.equal(notice.state, 'delivered'); assert.equal(notice.attempts, 1);
+  assert.equal(sent.length, 1); assert.ok(sent[0].includes(done.id)); assert.match(sent[0], /需要主人处理/);
+  assert.equal((await c.jobs()).length, 3);
+});
+
+for (const action of ['accept', 'correct', 'handoff', 'split', 'owner'] as const) test(`自动负责人：Claude Code 替身 ${action} 绑定原任务证据并进入现有处理`, {
+  skip: process.platform === 'win32' ? 'Windows 产品入口未开放 Claude Code 通道' : false,
+}, async t => {
+  const c = await world(t, { reviewer: 'claude-opus:high', action, canonical: action === 'correct' });
+  const done = await finish(c.run.id, action === 'correct' ? { flow: { offlineCorrection: { mode: 'offline_fixture' } } } : {});
+  const evidence = await reviewerEvidence(done.id), decision = done.flow!.lead!.decisions[0];
+  const job = await readJob(done.flow!.reviews[0].jobs![0]);
+  assert.equal(done.flow!.lead!.authority, 'claude-opus:high');
+  assert.equal(job.who, 'claude-opus'); assert.equal(job.effort, 'high');
+  assert.equal(job.mode, 'read-only'); assert.equal(job.autopilotRole, 'reviewer'); assert.equal(Boolean(job.network), false);
+  assert.equal(job.autopilot!.run, done.id); assert.equal(job.autopilot!.token, decision.token);
+  assert.deepEqual(decision.jobs, [job.id]);
+  assert.equal(decision.reply.action, action); assert.deepEqual(decision.reply.binding, evidence.data.binding);
+  assert.equal(decision.reply.binding.capsule, c.run.flow!.lead!.origin.fingerprint);
+  assert.match(await readFile(join(jobDir(job.id), 'report.md'), 'utf8'), new RegExp(LEAD_REVIEW_OPEN));
+  assert.equal(done.state, action === 'accept' ? 'completed' : 'needs_owner', done.reason);
+  if (action === 'accept') {
+    assert.equal(done.flow!.accepted, decision.reply.binding.candidate);
+    assert.equal(done.flow!.verification?.ok, true);
+  } else if (action === 'correct' || action === 'split') {
+    assert.equal(decision.compilation!.capsules.length, action === 'correct' ? 1 : 2);
+    assert.deepEqual(decision.compilation!.source, decision.reply.binding);
+  } else assert.match(done.ownerNote!, action === 'handoff' ? /负责人请求换人/ : /负责人请求主人接手/);
+  assert.equal((await c.jobs()).length, 2);
 });
 
 
@@ -1796,6 +2012,104 @@ for (const afterReservation of [false, true]) test(`纯运行故障：${afterRes
   assert.equal(child.recovered?.[0].op.job ?? child.writer?.job, job.id);
   assert.equal(stopped.usage!.read, (run.usage?.read ?? 0) + 11);
   assert.equal(await readFile(changed, 'utf8'), 'failed worker left changes\n');
+});
+
+async function spoilRecoveryCopy(c: { temp: string; git: (args: string[]) => Promise<string> }, worktree: string, kind: '目录被移走' | 'HEAD变化' | '分支变化') {
+  const text = await readFile(join(worktree, 'base.txt'), 'utf8');
+  if (kind === '目录被移走') {
+    const parked = join(c.temp, 'parked-copy');
+    await rename(worktree, parked);
+    return { text, parked };
+  }
+  if (kind === 'HEAD变化') {
+    await c.git(['-C', worktree, 'commit', '--allow-empty', '-m', 'tamper head']);
+    return { text, head: await c.git(['-C', worktree, 'rev-parse', 'HEAD']) };
+  }
+  await c.git(['-C', worktree, 'branch', 'xa/scene-tamper']);
+  await c.git(['-C', worktree, 'symbolic-ref', 'HEAD', 'refs/heads/xa/scene-tamper']);
+  return { text, head: await c.git(['-C', worktree, 'rev-parse', 'HEAD']) };
+}
+
+for (const when of ['故障后', '预留后'] as const) for (const kind of ['目录被移走', 'HEAD变化', '分支变化'] as const) test(`纯运行故障：${when}副本${kind}时转交主人并保留现场`, async t => {
+  const c = await independentSplitWorld(t, 'runtime');
+  let run = await readAutopilot(c.run.id);
+  for (let i = 0; i < 12 && !run.splitExecution?.children[0].writer?.job; i++) {
+    await stepAutopilot(run.id, c.deps);
+    run = await readAutopilot(run.id);
+  }
+  const before = run.splitExecution!.children[0];
+  const op = before.writer!;
+  const job = await readJob(op.job!);
+  const sibling = structuredClone(run.splitExecution!.children[1]);
+  process.kill(job.pid!, 'SIGTERM');
+  await until(() => !alive(job.pid));
+  await updateJob(job.id, j => {
+    j.state = 'failed';
+    j.termination = 'process_error';
+    j.exit = 2;
+    j.ended = new Date().toISOString();
+    j.usage = { read: 11, cached: 0, out: 1 };
+  });
+  if (when === '预留后') assert.equal(await stepAutopilot(run.id, c.deps), 'acted');
+  assert.equal(c.starts.length, 1);
+  const scene = await spoilRecoveryCopy(c, op.worktree, kind);
+  const starts = c.starts.length;
+  assert.equal(await stepAutopilot(run.id, c.deps), 'ended');
+  const stopped = await readAutopilot(run.id);
+  const child = stopped.splitExecution!.children[0];
+  const kept = child.recovered?.find(item => item.op.token === op.token)?.op ?? (child.writer?.token === op.token ? child.writer : undefined);
+  assert.equal(stopped.state, 'needs_owner');
+  assert.equal(stopped.ownerCode, 'owner_requested');
+  assert.equal(stopped.ownerNote, '子任务恢复副本无法核对，保留现场，未重新启动。');
+  assert.equal(stopped.base, run.base);
+  assert.equal(c.starts.length, starts);
+  assert.equal(child.taskId, before.taskId);
+  assert.equal(child.state, 'claimed');
+  assert.equal(child.failure, undefined);
+  assert.equal(kept?.token, op.token);
+  assert.equal(kept?.job, job.id);
+  assert.equal(child.resumes, when === '预留后' ? 1 : undefined);
+  if (when === '预留后') {
+    assert.equal(child.recovered?.[0].op.token, op.token);
+    assert.notEqual(child.writer?.token, op.token);
+    assert.equal(child.writer?.job, undefined);
+  } else assert.equal(child.recovered, undefined);
+  assert.equal(stopped.splitExecution!.calls, run.splitExecution!.calls + (when === '预留后' ? 1 : 0));
+  assert.equal(stopped.usage!.read, (run.usage?.read ?? 0) + 11);
+  assert.equal(stopped.usage!.cached, run.usage?.cached ?? 0);
+  assert.equal(stopped.usage!.out, (run.usage?.out ?? 0) + 1);
+  assert.deepEqual(stopped.splitExecution!.children[1], sibling);
+  await assert.rejects(access(join(autopilotDir(run.id), `split-${child.taskId}-${child.cap.attempt}-failure.json`)));
+  const sceneKept = async () => {
+    if (kind === '目录被移走') {
+      await assert.rejects(access(op.worktree));
+      assert.equal(await readFile(join(scene.parked!, 'base.txt'), 'utf8'), scene.text);
+      return;
+    }
+    assert.equal(await readFile(join(op.worktree, 'base.txt'), 'utf8'), scene.text);
+    if (kind === 'HEAD变化') {
+      assert.notEqual(scene.head, run.base);
+      assert.equal(await c.git(['-C', op.worktree, 'rev-parse', 'HEAD']), scene.head);
+      return;
+    }
+    assert.equal(await c.git(['-C', op.worktree, 'rev-parse', 'HEAD']), run.base);
+    assert.equal(await c.git(['-C', op.worktree, 'symbolic-ref', '--short', 'HEAD']), 'xa/scene-tamper');
+  };
+  await sceneKept();
+  const record = await readFile(join(autopilotDir(run.id), 'run.json'), 'utf8');
+  const entry = new URL('../src/core/autopilot-engine.ts', import.meta.url).href;
+  const script = `const{stepAutopilot}=await import(${JSON.stringify(entry)});const unexpected=async()=>{throw new Error('unexpected new request')};console.log(await stepAutopilot(${JSON.stringify(run.id)},{flow:{splitExecution:{writeSets:{one:['base.txt'],two:['part.txt']},publish:unexpected,start:unexpected},splitJoin:{startReview:unexpected}}}));`;
+  const cold = await exec(process.execPath, ['--input-type=module', '-e', script], c.repo, c.env);
+  assert.equal(cold.code, 0, cold.stderr);
+  assert.equal(cold.stdout.trim(), 'ended');
+  assert.equal(await readFile(join(autopilotDir(run.id), 'run.json'), 'utf8'), record);
+  const reread = await readAutopilot(run.id);
+  assert.equal(reread.state, 'needs_owner');
+  assert.equal(reread.ownerNote, stopped.ownerNote);
+  assert.equal(reread.splitExecution!.children[0].writer?.token, child.writer?.token);
+  assert.equal(reread.splitExecution!.children[0].recovered?.[0]?.op.token, child.recovered?.[0]?.op.token);
+  assert.equal(c.starts.length, starts);
+  await sceneKept();
 });
 
 test('纯运行故障：缺失用量保留原动作并停止',async t=>{

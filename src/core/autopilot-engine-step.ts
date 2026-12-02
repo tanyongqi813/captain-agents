@@ -11,7 +11,7 @@ import { assertAutopilotWorktree, captureAutopilotPatch, prepareAutopilotWorktre
 import type { AutopilotDeps } from './autopilot-engine-types.ts';
 import { selectOf, depsOf } from './autopilot-engine-services.ts';
 import { usageOfJobs } from './autopilot-engine-evidence.ts';
-import { ACTION_LOCK_WAIT_MS, exhaust, takeAction, startAction, recoverContinue, recordUsage, settle } from './autopilot-engine-actions.ts';
+import { ACTION_LOCK_WAIT_MS, exhaust, stopIneligibleLead, takeAction, startAction, recoverContinue, recordUsage, settle } from './autopilot-engine-actions.ts';
 import { startWriterHandoff, startPlanningAction } from './autopilot-engine-planning.ts';
 import { diagnose, recoverDiagnosis } from './autopilot-engine-diagnose.ts';
 
@@ -38,8 +38,16 @@ export async function stepAutopilot(id: string, deps: AutopilotDeps = {}): Promi
   if (first.offlineQueue && (!deps.offlineQueueExecution || !deps.start || !deps.find || !deps.stopJob)) throw new Error('离线队列登记不能启动执行者；真实队列仍关闭。');
   return withLock(actionLockDir(id), async () => {
     let run = await readAutopilot(id);
+    if (isEndedState(run.state)) return 'ended';
+    let unavailableLead: string | undefined;
+    if (run.flow?.lead) {
+      const settings = await readSettings(), authority = run.flow.lead.authority;
+      try { checkChoice(settings.workers, selection(authority)); }
+      catch { unavailableLead = authority; }
+    }
+    if (run.offlineQueue) return stepOfflineQueue(run, deps, unavailableLead); // 离线预留用自己的结算入口
+    if (unavailableLead) return stopIneligibleLead(run, unavailableLead, deps);
     if (run.action?.planning) await projectClaimLease(run, run.action, 'read');
-    if (run.offlineQueue) return stepOfflineQueue(run, deps); // 权威状态：锁内重读，不信锁外看到的
     if (run.flow && run.state === 'recovering' && !run.action) {
       run = await updateAutopilot(id, current => {
         current.state = current.nextPrompt ? 'executing' : current.flow!.candidate ? 'reviewing' : current.nodes.every(n => n.state === 'passed') ? 'verifying' : 'executing';
@@ -71,7 +79,7 @@ export async function stepAutopilot(id: string, deps: AutopilotDeps = {}): Promi
 
 // 预算用完：先按令牌把可能已经派出去、只是还没记上号的活认领出来停掉，再转 needs_owner。
 // 独立受控离线入口，绝不落到dispatchFlow/生产模型路径。
-async function stepOfflineQueue(run: AutopilotRun, deps: AutopilotDeps): Promise<'acted' | 'waiting' | 'ended'> {
+async function stepOfflineQueue(run: AutopilotRun, deps: AutopilotDeps, unavailableLead?: string): Promise<'acted' | 'waiting' | 'ended'> {
   if (!deps.offlineQueueExecution || !deps.start || !deps.find || !deps.stopJob) throw new Error('离线队列替身依赖不完整。');
   const { offlineQueuePermit } = await import('./offline-queue.ts');
   const end = async (budget: boolean) => {
@@ -107,6 +115,7 @@ async function stepOfflineQueue(run: AutopilotRun, deps: AutopilotDeps): Promise
         recordUsage(r, a, usage);
       }
       if (budget) advance(r, { kind: 'budget', limit: 'minutes' });
+      else if (unavailableLead) advance(r, { kind: 'blocked', note: `本次自动负责人 ${unavailableLead} 已不可用，离线执行已停止推进，请主人接手。` });
       else advance(r, { kind: 'owner', code: 'owner_requested', note: '离线队列执行已结束或准入证据变化；未自动续跑。' });
       if (unverified) r.ownerNote = '收尾仅停止已核对归属的任务；未知或外来记录未停止，请核对登记证据。';
     });
@@ -114,6 +123,7 @@ async function stepOfflineQueue(run: AutopilotRun, deps: AutopilotDeps): Promise
     await finalizeOfflineQueueRun({ mode: 'offline_fixture', run: run.id }).catch(() => undefined);
     return 'ended' as const;
   };
+  if (unavailableLead) return end(false);
   let permit: Awaited<ReturnType<typeof offlineQueuePermit>>;
   try { permit = await offlineQueuePermit(run, deps.now?.() ?? Date.now()); }
   catch { return end(false); }

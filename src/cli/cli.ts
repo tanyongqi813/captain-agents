@@ -33,7 +33,7 @@ import { queryQuota } from '../core/quota.ts';
 import { formatQuota } from './quota.ts';
 import { queryModels, refreshModelsWithBaseline, readModelsCache, viewModels, modelsCacheFrom } from '../core/models.ts';
 import { formatModels, formatDiscoveredModels } from './models.ts';
-import { whos, fastWhos, spec, keptWhos } from '../core/roster.ts';
+import { whos, fastWhos, spec, keptWhos, modelGone } from '../core/roster.ts';
 import { readSettings, loadConfiguredRoster } from '../core/settings.ts';
 import { effortNames } from '../core/policy.ts';
 import { slimOld } from '../core/slim.ts';
@@ -85,8 +85,9 @@ const help = () => `派活工作台：登记、派发和收集本机助手的任
   xagents team say <队号> "…"   # 负责人在频道里说一句，下一轮带给双方
   xagents team round <队号> [--note "…"]   # 停下的小队再走一轮
   xagents team stop <队号>   # 收场：停下在跑的那位和后台进程
-  xagents autopilot start <任务号> --project 名字 --who 选手:强度[:fast] [--who …] [--policy short|standard|long] [--ro] [--reviewer 审查者:强度] [--lead-review] [--fallback-writer 选手:强度[:fast] …]
-    --lead-review 显式使用新负责人协议（负责人须为 Codex）；增量胶囊未提交到起点时保存后暂停，不自动提交或绕过起点检查
+  xagents autopilot start <任务号> --project 名字 --who 选手:强度[:fast] [--who …] [--policy short|standard|long] [--ro] [--lead-review [--lead 选手:强度]] [--reviewer 审查者:强度] [--fallback-writer 选手:强度[:fast] …]
+    --lead-review 开启自动负责人协议，可用主人的缺省选择。--lead 指定 Codex 或 Claude Code 选手，和 --reviewer 二选一。
+    增量胶囊未提交到起点时保存后暂停，等主人确认。
     --fallback-writer 显式给出有序候选（最多5位）；仅负责人流程、关网且原写手明确退出/无改动时允许切换
     无人看守：从项目规划里挑一项真正可执行的 READY 任务，平台自己盯着往下走。
     这一版只搭骨架：只派活、记账、按预算停，不自动细拆、不审查、不验收，走完一步就交给主人
@@ -312,7 +313,7 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
       const listed = await listedProviders();
       console.log(table(['选手', '模型', '允许的强度', '快速版', '开关'], keptWhos.filter(who => listedWho(listed, who)).map(who => {
         const worker = workers[who], s = spec(who);
-        return [`${s.name}（${who}）`, s.shown, worker.efforts.map(e => `${e}（${effortNames[e]}）`).join('、'), worker.fast ? '允许' : '未开放', worker.enabled ? '开启' : '关闭'];
+        return [`${s.name}（${who}）`, s.shown, worker.efforts.map(e => `${e}（${effortNames[e]}）`).join('、'), worker.fast ? '允许' : '未开放', modelGone(who) ? '已下架' : worker.enabled ? '开启' : '关闭'];
       })));
       console.log(`派活限制：同时最多 ${limits.maxRunning} 件；${limits.quotaStop === null ? '额度不设停派线（主人在设置里关掉了）' : `额度用到 ${limits.quotaStop}% 停派`}（设置 → 选手与模型）`);
       console.log(`选手联网：${networkAllowed ? '开（打开后网络完全不限）' : '关'}（设置 → 联网）`);
@@ -455,11 +456,14 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
       if (rest.length === 1 && rest[0] === '--help') { console.log(help()); return 0; }
       if (!rest.length) throw new Error('autopilot 命令只支持 start、status、list、resume 和 stop，请运行 xagents --help。');
       if (rest[0] === 'start') {
-        const p = parse(rest.slice(1), ['project', 'who', 'policy', 'reviewer', 'fallback-writer'], ['ro', 'lead-review'], ['who', 'fallback-writer']);
+        const p = parse(rest.slice(1), ['project', 'who', 'policy', 'reviewer', 'lead', 'fallback-writer'], ['ro', 'lead-review'], ['who', 'fallback-writer']);
         arity(p.positional, 1);
         if (!p.one('project')) throw new Error('请用 --project 指定已登记的项目。');
         if (!p.options.who?.length) throw new Error('请用 --who 指定至少一位选手，写法是 选手:强度[:fast]。');
-        await autopilotStart({ project: p.one('project')!, taskId: p.positional[0], who: p.options.who, policy: p.one('policy'), ro: p.switches.has('ro'), reviewer: p.one('reviewer'), leadReview: p.switches.has('lead-review'), ...(p.options['fallback-writer'] ? {fallbackWriters:p.options['fallback-writer']} : {}) });
+        const lead = p.one('lead'), reviewer = p.one('reviewer'), leadReview = p.switches.has('lead-review');
+        if (lead !== undefined && reviewer !== undefined) throw new Error('--lead 和 --reviewer 只能选一个。');
+        if (lead !== undefined && !leadReview) throw new Error('请同时用 --lead-review 开启自动负责人协议。');
+        await autopilotStart({ project: p.one('project')!, taskId: p.positional[0], who: p.options.who, policy: p.one('policy'), ro: p.switches.has('ro'), reviewer: lead ?? reviewer, leadReview, ...(p.options['fallback-writer'] ? {fallbackWriters:p.options['fallback-writer']} : {}) });
         return 0;
       }
       if (rest[0] === 'status') { const p = parse(rest.slice(1)); arity(p.positional, 0, 1); await autopilotStatus(p.positional[0]); return 0; }
