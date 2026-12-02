@@ -6,7 +6,7 @@ import type { Settings, SettingsPatch } from '../shared/ipc.ts';
 import { deepseekEndpoint } from '../../src/core/deepseek-settings.ts';
 import { defaultColumns } from '../shared/ipc.ts';
 import { validateWorkersPatch } from '../../src/core/policy.ts';
-import { defaultLeadPatch, isAppearance, isQuotaStop, LIMIT_CAPS, slimDays } from '../../src/core/settings.ts';
+import { defaultLeadPatch, isAppearance, isCursorStallMode, isQuotaStop, LIMIT_CAPS, slimDays } from '../../src/core/settings.ts';
 import type { Appearance, SlimDays } from '../../src/core/settings.ts';
 
 // 归档名单：和核心 settings.ts 同一条线（数组、每个是合法项目名、最多 200 个）。名字规则同登记项目。
@@ -93,6 +93,9 @@ export function settingsPatch(value: unknown): SettingsPatch {
       patch.archivedProjects = archivedProjects(v);
     } else if (key === 'defaultLead') {
       patch.defaultLead = defaultLeadPatch(v);
+    } else if (key === 'cursorStallMode') {
+      if (!isCursorStallMode(v)) throw new Error('Cursor 停滞处理只能是关、只警告并记录或试行自动停手。');
+      patch.cursorStallMode = v;
     } else throw new Error('包含不认识的设置。');
   }
   return patch;

@@ -31,6 +31,7 @@ const APPEARANCES: { id: Values['appearance']; label: string }[] = [{ id: 'syste
 // view 里有“选手名单”和展示信息（看板数据），有了才显示“选手与模型”页；设置本身仍单独读、单独存。
 export function Settings({ close, view, notify }: { close(): void; view?: Pick<View, 'roster' | 'workers' | 'quota' | 'storage' | 'projects' | 'models' | 'unlisted' | 'leadChoices'> & Partial<Pick<View, 'selfcheck'>>; notify?(text: string): void }) {
   const [values, setValues] = useState<Values | null>(null), [error, setError] = useState(''), [workersError, setWorkersError] = useState('');
+  const [stallUnconfirmed, setStallUnconfirmed] = useState(false), [inputsLocked, setInputsLocked] = useState(false);
   const [leadPick, setLeadPick] = useState<string | null>(null);
   const lead = view?.leadChoices, remoteLead = lead?.value ?? '';
   const leadPending = leadPick !== null && leadPick !== remoteLead, leadShown = leadPick ?? remoteLead, leadWarning = leadPending ? null : lead?.warning ?? null;
@@ -39,7 +40,7 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
   ...lead.options.flatMap(option => option.efforts.map(effort => ({ id: `${option.who}:${effort}`, label: `${option.model} · ${effortNames[effort]}` })))] : [];
   useEffect(() => { setLeadPick(null); }, [remoteLead, lead?.warning]);
   const latest = useRef<Values | null>(null), saved = useRef<Values | null>(null), queued = useRef<SettingsPatch | null>(null);
-  const saving = useRef<Promise<boolean> | null>(null), mounted = useRef(true), [remembered, setRemembered] = useState(readPage);
+  const saving = useRef<Promise<boolean> | null>(null), readingBack = useRef(false), mounted = useRef(true), [remembered, setRemembered] = useState(readPage);
   const show = (next: Values | null) => { latest.current = next; if (mounted.current) setValues(next); };
   useEffect(() => {
     mounted.current = true;
@@ -47,13 +48,17 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
     return () => { mounted.current = false; };
   }, []);
   // 界面先显示新值，不禁用整组；同一时间只发一次保存，保存中来的改动记下来，存完再把最新的一起存上。
-  // 失败：全部退回上次存下的值；原因写在出问题的那一块（选手的写在“选手与模型”顶部，其余写在最上面）。
+  // 失败：Cursor 停滞档位先回读权威设置，显示实际档位；读不到就说明未确认并暂时禁用该选择，不把缓存旧档当成已确认。
+  // 回读还没回来时停用输入并挡住新的保存，不把新改动乐观显示后留在队列里。失败的那一版补丁不重发。
+  // 其余仍退回上次存下的值。原因写在出问题的那一块（选手的写在“选手与模型”顶部，其余写在最上面）。
   const save = async (patch: SettingsPatch) => {
-    if (!latest.current) return false;
+    // 权威回读未决时，这次改动不显示、不入队。进行中的那次保存仍占用 saving，避免另起一次写。
+    if (!latest.current || readingBack.current) return false;
     show(apply(latest.current, patch));
     queued.current = combine(queued.current, patch);
     if (saving.current) return saving.current;
-    setError(''); setWorkersError('');
+    if (!stallUnconfirmed) setError('');
+    setWorkersError('');
     const task = (async () => {
       let sending: SettingsPatch = {};
       try {
@@ -66,7 +71,28 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
         return true;
       } catch (e) {
         const lost = { ...sending, ...queued.current }, reason = errorReason(e);
-        queued.current = null; show(saved.current);
+        queued.current = null;
+        // 回读留在同一次保存里。未决期间入口已挡住新补丁；结束时再清空，失败的那一版也不重发。
+        if ('cursorStallMode' in lost) {
+          readingBack.current = true;
+          if (mounted.current) setInputsLocked(true);
+          try {
+            saved.current = await window.xa.getSettings();
+            if (mounted.current) setStallUnconfirmed(false);
+            show(saved.current);
+          } catch {
+            if (mounted.current) {
+              setStallUnconfirmed(true);
+              setWorkersError('');
+              setError('无法确认当前档位，请关掉设置后重试');
+            }
+            return false;
+          } finally {
+            queued.current = null;
+            readingBack.current = false;
+            if (mounted.current) setInputsLocked(false);
+          }
+        } else show(saved.current);
         if (mounted.current) {
           if (Object.keys(lost).some(key => key !== 'workers')) setError('保存失败：' + reason);
           if (lost.workers) setWorkersError('没能保存：' + reason);
@@ -116,7 +142,7 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
   return <Modal size="lg" flush label="设置" title="设置" onClose={close}>
     <SideNavLayout label="设置分页" items={pages} value={page} onChange={id => { setRemembered(id); rememberPage(id); }}>
       {error && <p role="alert" className="notice notice-bad">{error}</p>}
-      {!values ? <p className="muted">正在读取设置…</p> : <fieldset className="settings">
+      {!values ? <p className="muted">正在读取设置…</p> : <fieldset className="settings" disabled={inputsLocked}>
         {page === 'general' && <><SettingGroup>
           <SettingRow title="外观" note="选了立刻生效" group><Segmented label="外观" items={APPEARANCES} value={values.appearance} onChange={id => void save({ appearance: id as Values['appearance'] })} /></SettingRow>
           {([
@@ -144,6 +170,10 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
             {leadWarning === 'unavailable' && <Chip tone="warn">已不可用，请重选</Chip>}
             <Select label="缺省自动负责人" value={leadShown} items={leadItems} onChange={chooseLead} />
           </SettingRow></SettingGroup>}
+          <SettingGroup><SettingRow title="Cursor 停滞处理" note={<>从下一次开始的 Cursor 执行生效。{!stallUnconfirmed && values.cursorStallMode === 'trial-stop' && <span>未经真实校准。停手后保留报告和改动，交负责人处理。</span>}</>}>
+            <Select label="Cursor 停滞处理" disabled={stallUnconfirmed || inputsLocked} value={values.cursorStallMode ?? 'off'} items={[{ id: 'off', label: '关' }, { id: 'warn', label: '只警告并记录' }, { id: 'trial-stop', label: '试行自动停手' }]}
+              onChange={id => { if (id === 'off' || id === 'warn' || id === 'trial-stop') void save({ cursorStallMode: id }); }} />
+          </SettingRow></SettingGroup>
           <WorkerSettings view={view} values={values.workers} deepseek={values.deepseek} error={workersError} change={worker}
             configureDeepseek={async (deepseek, key) => {
               if (!await save({ deepseek })) return false;

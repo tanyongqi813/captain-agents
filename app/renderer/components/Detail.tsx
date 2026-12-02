@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { View, ViewJob } from '../../../src/core/view-types.ts';
 import { errorReason } from '../lib/errors.ts';
 import type { Entry, Target } from '../lib/board.ts';
-import { decisionText, fmtTime, isOpen, navigation, realState, STATE } from '../lib/board.ts';
+import { decisionText, fmtDur, fmtTime, isOpen, navigation, realState, STATE } from '../lib/board.ts';
 import { ActivityList, Button, CheckChip, Chip, ConfirmDialog, Elapsed, hasNestedModal, Modal, Section, TaskHead, TimingNote, WorkerRow } from '../ui/index.ts';
 import type { Workers } from '../ui/index.ts';
 import type { Open } from './Board.tsx';
@@ -62,11 +62,19 @@ export function RealCheck({ check }: { check: NonNullable<ViewJob['realCheck']> 
     {result && state.label !== '不需要' && result.shotCount > 0 && <p className="faint">附 {result.shotCount} 张截图</p>}
   </Section>;
 }
+const STALL_RESULT = { warning: '仍在警告', recovered: '自行恢复', unconfirmed: '未确认恢复', 'stop-requested': '已请求停手', stopped: '已停手' } as const;
+function CursorStall({ stall }: { stall: NonNullable<ViewJob['cursorStall']> }) {
+  return <Section title="Cursor 停滞">
+    {stall.current.map((row, index) => <Chip key={'now-' + index} tone="warn">{row.reason}，已持续 {fmtDur(row.awakeMs / 1000)}</Chip>)}
+    <ul className="plain-list">{stall.history.map((row, index) => <li key={index}>第 {row.round} 轮，{row.reason}，{fmtDur(row.awakeMs / 1000)}，{STALL_RESULT[row.result]}</li>)}</ul>
+  </Section>;
+}
 function JobBody({ job: j, workers }: { job: ViewJob; workers: Workers }) {
   const live = isOpen(j) || j.state === 'lost', result = resultText(j), actions = useActions();
   return <>
     <div className="jhead"><WorkerRow job={j} workers={workers} size="lg" detail="setting" elapsed={(isOpen(j) || j.seconds != null) ? <Elapsed job={j} /> : undefined} end={<><span>{STATE[j.state]}</span>{(j.check || j.checkSkipped) && <CheckChip job={j} />}</>} /></div>
     <Section title="要做什么"><p>{j.summary || '负责人还没留下说明'}</p></Section>
+    {j.cursorStall && <CursorStall stall={j.cursorStall} />}
     {j.network && <NetworkNote />}
     {(live || j.timing) && <Section title="进展"><TimingNote job={j} />{live && <ActivityList activity={j.activity} sleeps={j.sleeps} />}</Section>}
     {j.dispatchTrace && <DispatchTraceSection trace={j.dispatchTrace} />}

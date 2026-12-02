@@ -18,12 +18,15 @@ import type { DeepseekEndpoint } from './deepseek-settings.ts';
 export const appearances = ['system', 'light', 'dark'] as const;
 export type Appearance = typeof appearances[number];
 export const isAppearance = (value: unknown): value is Appearance => appearances.includes(value as Appearance);
+// Cursor 停滞看管只有这三档。缺省和写坏的值都按关，专用入口和普通设置补丁共用这一处判断。
+export type CursorStallMode = 'off' | 'warn' | 'trial-stop';
+export const isCursorStallMode = (value: unknown): value is CursorStallMode => value === 'off' || value === 'warn' || value === 'trial-stop';
 // 已归档的项目名（去重、按名字排好）。名字规则和登记项目一样（字母、汉字、数字、下划线、连字符），最多 200 个。
 const PROJECT_NAME = /^[\p{L}\p{N}_-]+$/u;
 const isArchived = (value: unknown): value is string[] => Array.isArray(value) && value.length <= 200
   && value.every(n => typeof n === 'string' && n.length <= 64 && n !== '.' && n !== '..' && PROJECT_NAME.test(n));
 const tidyArchived = (names: string[]) => [...new Set(names)].sort((a, b) => a.localeCompare(b, 'zh-CN'));
-export type Settings = { keepAwake: boolean; notifications: boolean; appearance: Appearance; storage: Storage; limits: Limits; archivedProjects: string[]; columns?: Record<string, string>; workers: WorkersPolicy; networkAllowed: boolean; models: ModelsConfig; deepseek: DeepseekEndpoint; defaultLead: string | null };
+export type Settings = { keepAwake: boolean; notifications: boolean; appearance: Appearance; storage: Storage; limits: Limits; archivedProjects: string[]; columns?: Record<string, string>; workers: WorkersPolicy; networkAllowed: boolean; models: ModelsConfig; deepseek: DeepseekEndpoint; defaultLead: string | null; cursorStallMode?: CursorStallMode };
 export type SettingsPatch = Partial<Omit<Settings, 'workers' | 'networkAllowed' | 'models'>> & { workers?: WorkersPolicy };
 const initialDefaultLead = 'codex-6-2-sol:high';
 export function defaultLeadChoice(value: unknown): { who: string; effort: Effort } | null {
@@ -83,6 +86,8 @@ function settings(config: Record<string, unknown>): Settings {
     // 联网总开关：缺省或写坏了都按关，旧的项目 network 字段忽略。
     networkAllowed: config.networkAllowed === true,
     ...(columns(colors) ? { columns: colors } : {}),
+    // 只有已经写成三档之一才带回；缺省和写坏的值读成关，但不在这里改盘。
+    ...(isCursorStallMode(config.cursorStallMode) ? { cursorStallMode: config.cursorStallMode } : {}),
   };
 }
 
@@ -179,9 +184,10 @@ export async function writeSettings(update: SettingsPatch | ((current: Settings)
     const patch = typeof update === 'function' ? update(structuredClone(current)) : update;
     if (object(patch) && Object.hasOwn(patch, 'autoUpdateCheck')) throw new Error('自动检查更新不能通过普通设置补丁修改，请使用专门的开关。');
     if (object(patch) && (Object.hasOwn(patch, 'network') || Object.hasOwn(patch, 'networkAllowed'))) throw new Error('联网不能通过普通设置补丁修改，请使用桌面应用的联网总开关。');
+    if (object(patch) && Object.hasOwn(patch, 'cursorStallMode') && !isCursorStallMode(patch.cursorStallMode)) throw new Error('Cursor 停滞处理只能是关、只警告并记录或试行自动停手。');
     if (!object(patch) || Object.entries(patch).some(([key, value]) =>
       key === 'workers' || key === 'defaultLead' ? false : key === 'deepseek' ? (() => { try { deepseekEndpoint(value); return false; } catch { return true; } })()
-        : key === 'columns' ? !columns(value) : key === 'appearance' ? !isAppearance(value) : key === 'storage' ? !isStorage(value) : key === 'limits' ? !isLimits(value) : key === 'archivedProjects' ? !isArchived(value) : !['keepAwake', 'notifications'].includes(key) || typeof value !== 'boolean')) {
+        : key === 'columns' ? !columns(value) : key === 'appearance' ? !isAppearance(value) : key === 'storage' ? !isStorage(value) : key === 'limits' ? !isLimits(value) : key === 'archivedProjects' ? !isArchived(value) : key === 'cursorStallMode' ? !isCursorStallMode(value) : !['keepAwake', 'notifications'].includes(key) || typeof value !== 'boolean')) {
       throw new Error(`设置不合法：防休眠和通知须为开或关，外观须为跟随系统、浅色或深色，自动清理须为开或关、天数只能 7、14、30，同时最多跑 1–${LIMIT_CAPS.maxRunning} 件、额度停派线只能 50%、60%、70%、80%、90%、不设限，归档项目须为项目名列表，列颜色须为文字映射。`);
     }
     const workersPatch = Object.hasOwn(patch, 'workers') ? validateWorkersPatch(patch.workers) : {};
@@ -223,14 +229,13 @@ export async function setNetworkAllowed(on: unknown): Promise<void> {
   });
 }
 
-// Cursor 看管使用专用入口，与普通设置补丁共用配置锁。
-export type CursorStallMode = 'off' | 'warn' | 'trial-stop';
+// Cursor 看管使用专用入口，与普通设置补丁共用配置锁和上面的档位校验。
 export async function readCursorStallMode(): Promise<CursorStallMode> {
   const value = (await readConfig()).cursorStallMode;
-  return value === 'warn' || value === 'trial-stop' ? value : 'off';
+  return isCursorStallMode(value) ? value : 'off';
 }
 export async function setCursorStallMode(mode: unknown): Promise<void> {
-  if (mode !== 'off' && mode !== 'warn' && mode !== 'trial-stop') throw new Error('Cursor 停滞看管档位无效。');
+  if (!isCursorStallMode(mode)) throw new Error('Cursor 停滞看管档位无效。');
   await withLock(paths().home, async () => {
     const config = await readConfig();
     await writeJson(join(paths().home, 'config.json'), { ...config, cursorStallMode: mode });

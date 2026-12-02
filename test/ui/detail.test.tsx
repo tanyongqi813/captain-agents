@@ -253,3 +253,32 @@ test('休眠放进时间线它该在的位置：醒来后有动作的在它上�
   show({ state: 'running', activity: [{ at: t(23, 13), kind: 'cmd', text: 'before-sleep' }], sleeps });
   expect(screen.getByText(/醒来后还没有新动作/)).toBeTruthy();
 });
+test('旧记录和其他没有停滞投影的任务不显示 Cursor 停滞', () => {
+  show();
+  expect(screen.queryByRole('heading', { name: 'Cursor 停滞' })).toBeNull();
+});
+test('当前警告用提醒色写出理由和已持续时长，历史保留轮次、原因、时长和结果', () => {
+  show({ cursorStall: {
+    current: [{ reason: '一直没有收到首个事件', awakeMs: 600_000 }],
+    history: [
+      { round: 1, reason: '一直没有收到首个事件', awakeMs: 600_000, result: 'warning' },
+      { round: 1, reason: '一次读取长时间没有结束', awakeMs: 900_000, result: 'recovered' },
+      { round: 2, reason: '反复读取同一内容', awakeMs: 300_000, result: 'stopped' },
+      { round: 2, reason: '一直没有收到首个事件', awakeMs: 600_000, result: 'unconfirmed' },
+      { round: 3, reason: '一次读取长时间没有结束', awakeMs: 1_000, result: 'stop-requested' },
+    ],
+  } });
+  expect(screen.getByText('一直没有收到首个事件，已持续 10 分 00 秒').className).toContain('chip-warn');
+  expect(screen.getByRole('heading', { name: 'Cursor 停滞' })).toBeTruthy();
+  expect(screen.getByText('第 1 轮，一直没有收到首个事件，10 分 00 秒，仍在警告')).toBeTruthy();
+  expect(screen.getByText('第 1 轮，一次读取长时间没有结束，15 分 00 秒，自行恢复')).toBeTruthy();
+  expect(screen.getByText('第 2 轮，反复读取同一内容，5 分 00 秒，已停手')).toBeTruthy();
+  expect(screen.getByText('第 2 轮，一直没有收到首个事件，10 分 00 秒，未确认恢复')).toBeTruthy();
+  const requested = screen.getByText('第 3 轮，一次读取长时间没有结束，1 秒，已请求停手');
+  expect(requested.textContent).not.toContain('已停手');
+});
+test('只有历史时不画当前警告', () => {
+  show({ cursorStall: { current: [], history: [{ round: 4, reason: '反复读取同一内容', awakeMs: 0, result: 'unconfirmed' }] } });
+  expect(screen.queryByText(/已持续/)).toBeNull();
+  expect(screen.getByText('第 4 轮，反复读取同一内容，0 秒，未确认恢复')).toBeTruthy();
+});

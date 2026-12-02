@@ -8,10 +8,11 @@ import { deepseekBudgetForGroup } from './deepseek-settings.ts';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { paths, safeName } from './paths.ts';
-import { interruption, listJobs } from './job.ts';
-import type { Job, Batch } from './job.ts';
+import { interruption, listJobs, readCursorStallRecord } from './job.ts';
+import type { Job, Batch, CursorStallWarning } from './job.ts';
+import { cursorStallLabel } from './execution-guard-runtime.ts';
 import { alive, readOptional, hasCode } from './fsx.ts';
-import { workerDisplay as workerDefaults, keptWhos, spec, allowedEfforts, supportsFast, isWho, isLeadWho, isKept, modelGone } from './roster.ts';
+import { workerDisplay as workerDefaults, keptWhos, spec, allowedEfforts, supportsFast, isWho, isLeadWho, isKept, isolationOf, modelGone } from './roster.ts';
 import { pendingOwnerSays, readChannel, readTeam, teamsDir } from './team.ts';
 import type { ChannelMessage, Team } from './team.ts';
 import { checkFor, verifyState } from './verify.ts';
@@ -162,6 +163,31 @@ export async function buildView(options: ListedOptions = {}): Promise<View> {
     ...(columns ? { theme: { columns } } : {}) };
 }
 
+const STALL_REASONS = ['first-event-wait', 'unfinished-read', 'repeated-read'] as const;
+const STALL_RESULTS = ['warning', 'recovered', 'unconfirmed', 'stop-requested', 'stopped'] as const;
+// 只投影 Cursor 上已经写过、而且字段还能读的停滞记录。时长沿用核心观察到的清醒毫秒。
+function cursorStallView(job: Job): { cursorStall: NonNullable<ViewJob['cursorStall']> } | Record<string, never> {
+  const stored = job.cursorStall;
+  if (!isWho(job.who) || isolationOf(job.who) !== 'cursor' || !stored || !Array.isArray(stored.history)) return {};
+  const history = stored.history.filter((entry): entry is CursorStallWarning => {
+    if (!entry || typeof entry !== 'object') return false;
+    const row = entry as Partial<CursorStallWarning>;
+    return STALL_REASONS.includes(row.reason as typeof STALL_REASONS[number])
+      && STALL_RESULTS.includes(row.result as typeof STALL_RESULTS[number])
+      && Number.isInteger(row.round) && (row.round ?? 0) >= 1
+      && typeof row.awakeMs === 'number' && Number.isFinite(row.awakeMs) && row.awakeMs >= 0
+      && (row.finalAwakeMs === undefined || typeof row.finalAwakeMs === 'number' && Number.isFinite(row.finalAwakeMs) && row.finalAwakeMs >= 0);
+  });
+  if (!history.length) return {};
+  const record = readCursorStallRecord({ ...job, cursorStall: { history, truncated: typeof stored.truncated === 'number' ? stored.truncated : 0 } });
+  const awake = (entry: CursorStallWarning) => entry.finalAwakeMs ?? entry.awakeMs;
+  return {
+    cursorStall: {
+      current: record.current.map(entry => ({ reason: cursorStallLabel(entry.reason), awakeMs: awake(entry) })),
+      history: record.history.map(entry => ({ round: entry.round, reason: cursorStallLabel(entry.reason), awakeMs: awake(entry), result: entry.result })),
+    },
+  };
+}
 function publicJob(job: Job, typical: number | null): ViewJob {
   const { id, batch, project, who, model, effort, kind, title, state, base } = job;
   const { rating } = job;
@@ -179,6 +205,7 @@ function publicJob(job: Job, typical: number | null): ViewJob {
     plan: job.plan ? { taskId: job.plan.taskId, spec: job.plan.spec } : null,
     ...(job.autopilot ? { autopilot: { run: job.autopilot.run } } : {}),
     termination: job.termination ?? null,
+    ...cursorStallView(job),
     activity: job.activity ?? [], timing: job.timing ?? null,
     ...((job.dispatchTrace || job.timing || job.usage) ? { dispatchTrace: {
       ...(job.dispatchTrace?.schema === 2 ? job.dispatchTrace : { ...(job.dispatchTrace?.promptBytes === undefined ? {} : { promptBytes: job.dispatchTrace.promptBytes }), requestLowerBound: 0, requestExact: false as const }),

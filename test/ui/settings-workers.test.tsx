@@ -8,15 +8,29 @@ afterEach(() => { cleanup(); localStorage.clear(); });
 
 type Workers = Values['workers'];
 // 假的设置存取：先记下每次保存，按约定“选手逐个整体替换”合并；hold 时保存一直挂着，由测试放行；reject 时保存被核心拒绝。
-function setup({ view = fixtureView(), workers, reject, hold }: { view?: ReturnType<typeof fixtureView>; workers?: Workers; reject?: string; hold?: boolean } = {}) {
-  let current: Values = { keepAwake: true, notifications: true, appearance: 'system' as const, openAtLogin: false, storage: { slim: true, days: 14 }, limits: { maxRunning: 12, quotaStop: 80 as const }, workers: structuredClone(workers ?? view.settings.workers), networkAllowed: false };
-  const release: (() => void)[] = [];
+// persistOnReject：拒绝前已经写入当前配置，用来模拟落盘后的回包失败。reread 为 fail 时，打开页面之后的回读失败。
+// holdRead：打开页面之后的第一次回读先挂起，由测试放行，用来卡住权威结果还没回来的那段。
+function setup({ view = fixtureView(), workers, reject, hold, cursorStallMode, persistOnReject = false, reread, holdRead = false }: { view?: ReturnType<typeof fixtureView>; workers?: Workers; reject?: string; hold?: boolean; cursorStallMode?: Values['cursorStallMode']; persistOnReject?: boolean; reread?: 'fail'; holdRead?: boolean } = {}) {
+  let current: Values = { keepAwake: true, notifications: true, appearance: 'system' as const, openAtLogin: false, storage: { slim: true, days: 14 }, limits: { maxRunning: 12, quotaStop: 80 as const }, workers: structuredClone(workers ?? view.settings.workers), networkAllowed: false, ...(cursorStallMode === undefined ? {} : { cursorStallMode }) };
+  let reads = 0;
+  const release: (() => void)[] = [], releaseRead: (() => void)[] = [];
   const apply = (patch: SettingsPatch) => { current = { ...current, ...patch, workers: { ...current.workers, ...patch.workers } }; return structuredClone(current); };
-  const setSettings = vi.fn((patch: SettingsPatch) => reject ? Promise.reject(new Error(reject))
-    : hold ? new Promise<Values>(resolve => release.push(() => resolve(apply(patch)))) : Promise.resolve(apply(patch)));
-  window.xa = fixtureBridge({ getSettings: vi.fn(async () => structuredClone(current)), setSettings });
+  const setSettings = vi.fn((patch: SettingsPatch) => {
+    if (reject) {
+      if (persistOnReject) apply(patch);
+      return Promise.reject(new Error(reject));
+    }
+    return hold ? new Promise<Values>(resolve => release.push(() => resolve(apply(patch)))) : Promise.resolve(apply(patch));
+  });
+  const getSettings = vi.fn(async () => {
+    reads += 1;
+    if (reread === 'fail' && reads > 1) throw new Error('读不到设置。');
+    if (holdRead && reads > 1 && releaseRead.length === 0) await new Promise<void>(resolve => releaseRead.push(resolve));
+    return structuredClone(current);
+  });
+  window.xa = fixtureBridge({ getSettings, setSettings });
   render(<Settings close={() => {}} view={view} />);
-  return { view, setSettings, release };
+  return { view, setSettings, getSettings, release, releaseRead };
 }
 const row = (who: string) => document.querySelector<HTMLElement>(`[data-who="${who}"]`)!;
 const control = (who: string, name: string) => within(row(who)).getByRole('checkbox', { name }) as HTMLButtonElement;
@@ -261,4 +275,106 @@ test('缺省自动负责人保存失败时退回上次的选择，并在页面�
   expect((await screen.findByRole('alert')).textContent).toBe('保存失败：强度不可用。');
   await waitFor(() => expect((screen.getByRole('combobox', { name: '缺省自动负责人' }) as HTMLSelectElement).value).toBe('codex-luna:high'));
   expect(setSettings).toHaveBeenCalledWith({ defaultLead: 'codex:high' });
+});
+
+const stall = () => screen.getByRole('combobox', { name: 'Cursor 停滞处理' }) as HTMLSelectElement;
+
+test('Cursor 停滞处理缺省关，三档按顺序保存，试行档写明未经校准，界面没有时长输入', async () => {
+  const { setSettings } = setup(); await ready();
+  const select = stall();
+  expect(select.value).toBe('off');
+  expect([...select.options].map(option => option.textContent)).toEqual(['关', '只警告并记录', '试行自动停手']);
+  expect(select.closest('.setting-note, .setting-row')!.textContent).toContain('从下一次开始的 Cursor 执行生效。');
+  expect(screen.queryByText('未经真实校准。停手后保留报告和改动，交负责人处理。')).toBeNull();
+  expect(select.closest('.setting-row')!.querySelector('input, textarea')).toBeNull();
+  fireEvent.change(select, { target: { value: 'warn' } });
+  await waitFor(() => expect(setSettings).toHaveBeenLastCalledWith({ cursorStallMode: 'warn' }));
+  expect(screen.queryByText('未经真实校准。停手后保留报告和改动，交负责人处理。')).toBeNull();
+  fireEvent.change(select, { target: { value: 'trial-stop' } });
+  await waitFor(() => expect(setSettings).toHaveBeenLastCalledWith({ cursorStallMode: 'trial-stop' }));
+  expect(screen.getByText('未经真实校准。停手后保留报告和改动，交负责人处理。')).toBeTruthy();
+  fireEvent.change(select, { target: { value: 'off' } });
+  await waitFor(() => expect(setSettings).toHaveBeenLastCalledWith({ cursorStallMode: 'off' }));
+  expect(screen.queryByText('未经真实校准。停手后保留报告和改动，交负责人处理。')).toBeNull();
+});
+
+test('Cursor 停滞处理沿用保存队列，保存中的后一次改动随后送出', async () => {
+  const { setSettings, release } = setup({ hold: true }); await ready();
+  fireEvent.change(stall(), { target: { value: 'warn' } });
+  fireEvent.change(stall(), { target: { value: 'trial-stop' } });
+  expect(setSettings).toHaveBeenCalledTimes(1);
+  expect(setSettings.mock.calls[0][0]).toEqual({ cursorStallMode: 'warn' });
+  expect(stall().value).toBe('trial-stop');
+  await act(async () => release[0]());
+  await waitFor(() => expect(setSettings).toHaveBeenCalledTimes(2));
+  expect(setSettings.mock.calls[1][0]).toEqual({ cursorStallMode: 'trial-stop' });
+});
+
+test('Cursor 停滞处理保存失败时退回上次档位，并写明原因', async () => {
+  const { setSettings } = setup({ cursorStallMode: 'warn', reject: '磁盘满了。' });
+  await ready();
+  expect(stall().value).toBe('warn');
+  fireEvent.change(stall(), { target: { value: 'trial-stop' } });
+  expect((await screen.findByRole('alert')).textContent).toBe('保存失败：磁盘满了。');
+  await waitFor(() => expect(stall().value).toBe('warn'));
+  expect(screen.queryByText('未经真实校准。停手后保留报告和改动，交负责人处理。')).toBeNull();
+  expect(setSettings).toHaveBeenCalledWith({ cursorStallMode: 'trial-stop' });
+});
+
+test('Cursor 停滞处理已落盘但回包失败时回读实际档位，并保留试行提醒', async () => {
+  const { setSettings, getSettings } = setup({ persistOnReject: true, reject: '刷新失败。' });
+  await ready();
+  expect(stall().value).toBe('off');
+  const reads = getSettings.mock.calls.length;
+  fireEvent.change(stall(), { target: { value: 'trial-stop' } });
+  expect((await screen.findByRole('alert')).textContent).toBe('保存失败：刷新失败。');
+  await waitFor(() => expect(stall().value).toBe('trial-stop'));
+  expect(screen.getByText('未经真实校准。停手后保留报告和改动，交负责人处理。')).toBeTruthy();
+  expect(stall().disabled).toBe(false);
+  expect([...stall().options].map(option => option.textContent)).toEqual(['关', '只警告并记录', '试行自动停手']);
+  expect(setSettings).toHaveBeenCalledTimes(1);
+  expect(setSettings).toHaveBeenCalledWith({ cursorStallMode: 'trial-stop' });
+  expect(getSettings).toHaveBeenCalledTimes(reads + 1);
+});
+
+test('Cursor 停滞处理保存失败且读不到档位时说明未确认，不把旧档显示成已确认', async () => {
+  const { setSettings, getSettings } = setup({ reread: 'fail', reject: '刷新失败。' });
+  await ready();
+  expect(stall().value).toBe('off');
+  const reads = getSettings.mock.calls.length;
+  fireEvent.change(stall(), { target: { value: 'trial-stop' } });
+  expect((await screen.findByRole('alert')).textContent).toBe('无法确认当前档位，请关掉设置后重试');
+  await waitFor(() => expect(stall().disabled).toBe(true));
+  expect(stall().value).not.toBe('off');
+  expect(screen.queryByText('未经真实校准。停手后保留报告和改动，交负责人处理。')).toBeNull();
+  expect(screen.queryByText('保存失败：刷新失败。')).toBeNull();
+  expect([...stall().options].map(option => option.textContent)).toEqual(['关', '只警告并记录', '试行自动停手']);
+  expect(setSettings).toHaveBeenCalledTimes(1);
+  expect(setSettings).toHaveBeenCalledWith({ cursorStallMode: 'trial-stop' });
+  expect(getSettings).toHaveBeenCalledTimes(reads + 1);
+});
+
+test('权威回读未完成时再改档位，恢复后的无关保存不会带上停手模式', async () => {
+  const { setSettings, getSettings, releaseRead } = setup({ reject: '刷新失败。', holdRead: true });
+  await ready();
+  const reads = getSettings.mock.calls.length;
+  fireEvent.change(stall(), { target: { value: 'trial-stop' } });
+  await waitFor(() => expect(getSettings).toHaveBeenCalledTimes(reads + 1));
+  await waitFor(() => expect(stall().disabled).toBe(true));
+  expect(document.querySelector('fieldset.settings')!.hasAttribute('disabled')).toBe(true);
+  fireEvent.change(stall(), { target: { value: 'warn' } });
+  expect(stall().value).toBe('trial-stop');
+  expect(setSettings).toHaveBeenCalledTimes(1);
+  expect(setSettings.mock.calls[0][0]).toEqual({ cursorStallMode: 'trial-stop' });
+  await act(async () => releaseRead[0]());
+  expect((await screen.findByRole('alert')).textContent).toBe('保存失败：刷新失败。');
+  await waitFor(() => expect(stall().value).toBe('off'));
+  expect(stall().disabled).toBe(false);
+  expect(document.querySelector('fieldset.settings')!.hasAttribute('disabled')).toBe(false);
+  expect(screen.queryByText('未经真实校准。停手后保留报告和改动，交负责人处理。')).toBeNull();
+  expect(getSettings).toHaveBeenCalledTimes(reads + 1);
+  fireEvent.change(screen.getByRole('combobox', { name: '同时最多跑' }), { target: { value: '4' } });
+  await waitFor(() => expect(setSettings).toHaveBeenCalledTimes(2));
+  expect(setSettings.mock.calls[1][0]).toEqual({ limits: { maxRunning: 4, quotaStop: 80 } });
+  expect(setSettings.mock.calls.filter(([patch]) => Object.hasOwn(patch, 'cursorStallMode'))).toEqual([[{ cursorStallMode: 'trial-stop' }]]);
 });

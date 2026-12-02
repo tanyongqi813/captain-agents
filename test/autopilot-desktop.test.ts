@@ -363,3 +363,123 @@ test('桌面显式启动接受 Claude Code，候选失效不建记录，已运�
   assert.equal((await listAutopilots()).runs.length, 1);
   await readSettings();
 });
+
+test('Cursor 停滞档位经原设置桥保存并可冷读，坏补丁不写盘', async t => {
+  const c = await world(t);
+  const { settingsActions, settingsPatch } = await import('../app/main/actions.ts');
+  const { readSettings, readCursorStallMode, setCursorStallMode, writeSettings } = await import('../src/core/settings.ts');
+  const { exec } = await import('./helpers.ts');
+  const file = join(c.home, 'config.json');
+  const actions = settingsActions({ readSettings, writeSettings, setNetworkAllowed: async () => {}, getLogin: () => false, setLogin() {} }, async () => {});
+  assert.equal(await readCursorStallMode(), 'off');
+  assert.equal((await readSettings()).cursorStallMode, undefined);
+  for (const bad of ['pause', 1, null, 'trial', { mode: 'warn' }]) {
+    assert.throws(() => settingsPatch({ cursorStallMode: bad }));
+    await assert.rejects(actions.set([{ cursorStallMode: bad }]));
+    await assert.rejects(writeSettings({ cursorStallMode: bad as never }));
+  }
+  await assert.rejects(readFile(file, 'utf8'), { code: 'ENOENT' });
+  const coldOf = async () => {
+    const code = `import{readSettings,readCursorStallMode}from ${JSON.stringify(new URL('../src/core/settings.ts', import.meta.url).href)};const settings=await readSettings();process.stdout.write(JSON.stringify({stored:settings.cursorStallMode??null,mode:await readCursorStallMode()}));`;
+    return exec(process.execPath, ['--input-type=module', '-e', code], c.repo, c.env);
+  };
+  for (const mode of ['warn', 'trial-stop', 'off'] as const) {
+    assert.equal((await actions.set([{ cursorStallMode: mode, keepAwake: false }])).cursorStallMode, mode);
+    const saved = JSON.parse(await readFile(file, 'utf8'));
+    assert.equal(saved.cursorStallMode, mode);
+    assert.equal(saved.keepAwake, false);
+    const cold = await coldOf();
+    assert.equal(cold.code, 0, cold.stderr);
+    assert.deepEqual(JSON.parse(cold.stdout), { stored: mode, mode });
+  }
+  const bytes = await readFile(file, 'utf8');
+  assert.throws(() => settingsPatch({ cursorStallMode: 'warn', extra: 1 }));
+  await assert.rejects(actions.set([{ cursorStallMode: 'warn', extra: 1 }]));
+  await assert.rejects(writeSettings({ cursorStallMode: 'later' as never }));
+  assert.equal(await readFile(file, 'utf8'), bytes);
+  await writeFile(file, JSON.stringify({ cursorStallMode: 'unknown', keepAwake: true, other: { nested: true } }));
+  assert.equal(await readCursorStallMode(), 'off');
+  assert.equal((await readSettings()).cursorStallMode, undefined);
+  await writeSettings({ notifications: false });
+  const kept = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(kept.cursorStallMode, 'unknown');
+  assert.equal(kept.keepAwake, true);
+  assert.equal(kept.notifications, false);
+  assert.deepEqual(kept.other, { nested: true });
+  await setCursorStallMode('warn');
+  assert.equal((await readSettings()).cursorStallMode, 'warn');
+  assert.equal(await readCursorStallMode(), 'warn');
+});
+
+test('Cursor 停滞投影只给有记录的 Cursor 任务，跨轮、失联和缺字段都不改成已停手', async t => {
+  const c = await world(t);
+  const { createJob } = await import('../src/core/job.ts');
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  t.after(() => { child.kill(); });
+  const live = child.pid;
+  assert.ok(live);
+  const at = '2026-12-02T00:00:00.000Z';
+  const job = (id: string, who: 'cursor-grok' | 'codex', extra: Record<string, unknown> = {}) => createJob({
+    id, batch: 'b', project: 'demo', repo: c.repo, base: 'abc', worktree: c.repo, branch: 'xa/' + id,
+    who, model: 'model', effort: 'high', mode: 'workspace-write', kind: '实现', title: id, summary: '说明',
+    state: 'done', created: at, started: at, ...extra,
+  } as never);
+  const secret = { round: 1, reason: 'repeated-read', at, awakeMs: 1_000, result: 'stop-requested', tool: 'secret-tool-path' };
+  await job('cursor-now', 'cursor-grok', {
+    state: 'running', pid: live,
+    cursorStallStop: { round: 1, reason: 'first-event-wait', at, note: 'hidden-stop-note' },
+    cursorStall: { truncated: 0, history: [
+      { round: 1, reason: 'first-event-wait', at, awakeMs: 600_000, result: 'warning' },
+      { round: 1, reason: 'unfinished-read', at, awakeMs: 900_000, result: 'recovered' },
+      { round: 1, reason: 'first-event-wait', at, awakeMs: 600_000, finalAwakeMs: 650_000, result: 'stopped' },
+      secret,
+    ] },
+  });
+  await job('cursor-round', 'cursor-grok', {
+    state: 'running', pid: live, resume: { round: 2, prompt: 'next.txt' },
+    cursorStall: { truncated: 0, history: [
+      { round: 1, reason: 'repeated-read', at, awakeMs: 120_000, result: 'warning' },
+      { round: 2, reason: 'first-event-wait', at, awakeMs: 600_000, result: 'warning' },
+    ] },
+  });
+  await job('cursor-dead', 'cursor-grok', {
+    state: 'running', pid: 2147483500,
+    cursorStall: { truncated: 0, history: [{ round: 1, reason: 'unfinished-read', at, awakeMs: 900_000, result: 'warning' }] },
+  });
+  await job('cursor-gap', 'cursor-grok', {
+    cursorStall: { truncated: 0, history: [
+      { round: 1, reason: 'first-event-wait', at, result: 'warning' },
+      { round: 2, reason: 'nope', at, awakeMs: 5, result: 'warning' },
+      { round: 2, reason: 'unfinished-read', at, awakeMs: 2_000, result: 'unconfirmed' },
+    ] },
+  });
+  await job('cursor-old', 'cursor-grok');
+  await job('codex-stall', 'codex', {
+    cursorStall: { truncated: 0, history: [{ round: 1, reason: 'first-event-wait', at, awakeMs: 600_000, result: 'warning' }] },
+  });
+  const rows = Object.fromEntries((await buildView()).jobs.map(item => [item.id, item]));
+  const now = rows['cursor-now'].cursorStall!;
+  assert.deepEqual(now.current, [{ reason: '一直没有收到首个事件', awakeMs: 600_000 }]);
+  assert.deepEqual(now.history.map(item => [item.round, item.reason, item.awakeMs, item.result]), [
+    [1, '一直没有收到首个事件', 600_000, 'warning'],
+    [1, '一次读取长时间没有结束', 900_000, 'recovered'],
+    [1, '一直没有收到首个事件', 650_000, 'stopped'],
+    [1, '反复读取同一内容', 1_000, 'stop-requested'],
+  ]);
+  assert.equal('at' in now.history[0], false);
+  assert.doesNotMatch(JSON.stringify(rows['cursor-now']), /secret-tool-path|hidden-stop-note/);
+  const round = rows['cursor-round'].cursorStall!;
+  assert.deepEqual(round.current, [{ reason: '一直没有收到首个事件', awakeMs: 600_000 }]);
+  assert.deepEqual(round.history.map(item => item.result), ['unconfirmed', 'warning']);
+  assert.equal(rows['cursor-dead'].state, 'lost');
+  assert.deepEqual(rows['cursor-dead'].cursorStall!.current, []);
+  assert.deepEqual(rows['cursor-dead'].cursorStall!.history.map(item => item.result), ['unconfirmed']);
+  assert.equal(rows['cursor-dead'].cursorStall!.history[0].awakeMs, 900_000);
+  assert.deepEqual(rows['cursor-gap'].cursorStall, {
+    current: [], history: [{ round: 2, reason: '一次读取长时间没有结束', awakeMs: 2_000, result: 'unconfirmed' }],
+  });
+  assert.equal(rows['cursor-old'].cursorStall, undefined);
+  assert.equal(rows['codex-stall'].cursorStall, undefined);
+  assert.doesNotMatch(JSON.stringify(rows['codex-stall']), /一直没有收到首个事件/);
+});

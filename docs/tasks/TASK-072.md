@@ -1,7 +1,7 @@
 # TASK-072 — 桌面设置 Cursor 停滞处理
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `Medium`
 - dependencies: `TASK-057[PASSED|PASSED_WITH_NOTES]`
@@ -44,4 +44,4 @@ TASK-057 核心存取和记录契约通过后执行。
 ## 微批边界
 
 - expected_primary_files: `4`
-- exception_reason: `none`
+- exception_reason: `设置保存和任务详情共同接入核心停滞契约，桥、公共视图与界面需一起交付。`

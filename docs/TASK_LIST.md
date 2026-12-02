@@ -75,7 +75,7 @@
 | [TASK-069](tasks/TASK-069.md) | 桌面应用里的无人看守授权页 | DRAFT | P1 | Medium | TASK-043 | none |
 | [TASK-070](tasks/TASK-070.md) | 桌面选择缺省自动负责人 | PASSED_WITH_NOTES | P1 | Medium | TASK-062 | none |
 | [TASK-071](tasks/TASK-071.md) | 缺省自动负责人设置回归预期 | PASSED_WITH_NOTES | P1 | Low | TASK-062 | none |
-| [TASK-072](tasks/TASK-072.md) | 桌面设置 Cursor 停滞处理 | DRAFT | P1 | Medium | TASK-057 | none |
+| [TASK-072](tasks/TASK-072.md) | 桌面设置 Cursor 停滞处理 | PASSED_WITH_NOTES | P1 | Medium | TASK-057 | none |
 | [TASK-073](tasks/TASK-073.md) | 固定负责人派活与验证脚本 | PASSED_WITH_NOTES | P1 | Medium | none | none |
 | [TASK-074](tasks/TASK-074.md) | macOS 回收进程组时把只剩僵尸的组当成已回收 | PASSED | P1 | Medium | none | none |
 
@@ -102,6 +102,7 @@
   - TASK-057 已带备注收口。Cursor 三档的核心和回交证据已核对，默认关。桌面 TASK-072 依更新后的界面规范后续接入。真实校准和通道冒烟仍待验。[057 复审记录](reviews/TASK-057/attempt-03.md)
   - TASK-073 已带备注收口。固定脚本已用于隔离外复跑，后续派活和验证统一用它们。修改脚本先问主人。本轮联合定向 265/265、全量界面 387/387、全量核心 1535 通过 10 跳过，3 项失败均归 TASK-058。[073 复审记录](reviews/TASK-073/attempt-02.md)
   - TASK-074 已收口。macOS 进程组回收修复后，四个受保护用例满载各连续通过 10 次。全量核心 1542 通过、10 跳过、0 失败，界面 387/387。TASK-058 保留手动入口和单调时钟检查。[074 复审记录](reviews/TASK-074/attempt-01.md)
+  - TASK-072 已带备注收口。核对 Cursor 停滞三档、失败回读和任务详情，核心 1544 通过、10 跳过，界面 396/396。浅色、深色和窄窗已看图，系统展开菜单留发布验收。[072 复审记录](reviews/TASK-072/attempt-03.md)
 
 - 2026-11-03实际恢复推进：046 current13正常独立子执行/共享预算/安全隔离/独立汇合已接，F-15已修；029 current07正常CLI候选回退与网络快照保持。整体未完成，不标整Task PASSED。剩余范围和统一复审检查点见 implementation/2026-11-03-remaining-delivery.md；下一首要子correct/有界运行恢复，再按真实依赖推进043/026。
 

@@ -1,4 +1,4 @@
-import type { Activity, Batch, DispatchTrace, Job, Rating, Timing, Who } from './job.ts';
+import type { Activity, Batch, CursorStallWarning, DispatchTrace, Job, Rating, Timing, Who } from './job.ts';
 import type { Stat } from './stats.ts';
 import type { Profile, TagKind } from './profiles.ts';
 import type { Provider } from './quota.ts';
@@ -53,6 +53,11 @@ export type ViewJob = Pick<Job, 'id' | 'batch' | 'project' | 'who' | 'model' | '
   plan: { taskId: string; spec: string } | null;
   // 收尾原因（docs/tasks/TASK-008.md）：手动停、停滞、总超时、看管异常；旧记录没有这一字段，界面显示成 null。
   termination: 'manual' | 'stalled' | 'timed_out' | 'process_error' | null;
+  // Cursor 停滞的展示投影。没有记录或其他通道不带这一项。理由已译成中文，时长是核心观察到的清醒毫秒。
+  cursorStall?: {
+    current: { reason: string; awakeMs: number }[];
+    history: { round: number; reason: string; awakeMs: number; result: CursorStallWarning['result'] }[];
+  };
   activity: Activity[];
   // 每一步的时间；老任务没有记录时为 null。给人看的话用 src/core/duration.ts 的 describeTiming。
   timing: Timing | null;
