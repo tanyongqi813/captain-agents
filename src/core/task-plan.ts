@@ -821,6 +821,24 @@ export type OfflineQueuePreview = { executable: false; reason: 'closed' | 'inval
   candidates: OfflineQueueCandidate[];
   writeSetReview?: { parallel: false; sharedResources: 'unproven'; truncated: boolean;
     contracts: OfflineQueueCandidate[]; unprovenTasks: string[]; conflicts: { left: string; right: string }[] } };
+// 离线队列和首轮核对共用白名单：每一行只能是引用路径或唯一上限，超限、越界和歧义整份拒绝。
+export function strictCapsuleAllowlist(text: string): string[] | null {
+  const lines = section(text, '修改白名单').map(line => line.trim()).filter(Boolean);
+  const paths: string[] = [];
+  let max: number | undefined;
+  let bad = false;
+  for (const line of lines) {
+    const limit = /^- max_modified_files: `([1-9]\d*)`$/.exec(line);
+    const file = /^- `([^`]+)`$/.exec(line);
+    if (limit && max === undefined) max = Number(limit[1]);
+    else if (file) paths.push(file[1]);
+    else bad = true;
+  }
+  if (bad || !paths.length || max === undefined || max > 20 || paths.length > max
+    || paths.some(p => p.length > 240 || /[\\:*?\[\]{}\x00-\x20\x7f]/.test(p) || p.startsWith('/') || p.split('/').some(x => !x || x === '.' || x === '..'))
+    || new Set(paths.map(p => p.toLowerCase())).size !== paths.length) return null;
+  return paths;
+}
 function offlineQueuePreview(files: HandoffFiles, report: HandoffReport, input: OfflineQueueInput): OfflineQueuePreview {
   const empty = (reason: OfflineQueuePreview['reason']): OfflineQueuePreview => ({ executable: false, reason, candidates: [] });
   const g = input?.grant;
@@ -857,18 +875,8 @@ function offlineQueuePreview(files: HandoffFiles, report: HandoffReport, input: 
     const task = report.tasks.find(t => t.id === id)!;
     const rel = `docs/execution/${id}/attempt-${task.currentAttempt}.md`, cap = files.capsules.find(c => c.rel === rel);
     if (!cap) { unproven(id); continue; }
-    const lines = section(cap.text, '修改白名单').map(line => line.trim()).filter(Boolean);
-    const paths: string[] = []; let max: number | undefined; let bad = false;
-    for (const line of lines) {
-      const limit = /^- max_modified_files: `([1-9]\d*)`$/.exec(line);
-      const file = /^- `([^`]+)`$/.exec(line);
-      if (limit && max === undefined) max = Number(limit[1]);
-      else if (file) paths.push(file[1]);
-      else bad = true;
-    }
-    if (bad || !paths.length || max === undefined || max > 20 || paths.length > max
-      || paths.some(p => p.length > 240 || /[\\:*?\[\]{}\x00-\x20\x7f]/.test(p) || p.startsWith('/') || p.split('/').some(x => !x || x === '.' || x === '..'))
-      || new Set(paths.map(p => p.toLowerCase())).size !== paths.length) { unproven(id); continue; }
+    const paths = strictCapsuleAllowlist(cap.text);
+    if (!paths) { unproven(id); continue; }
     const candidate = { taskId: id, attempt: task.currentAttempt, capsule: rel, fingerprint: capsuleFingerprint(cap.text), files: paths };
     selected ??= candidate;
     if (contracts.length < 20) contracts.push(candidate); else truncated = true;

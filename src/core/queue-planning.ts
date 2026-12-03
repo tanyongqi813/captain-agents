@@ -105,7 +105,7 @@ async function isCommit(repo: string, base: string): Promise<boolean> {
     return type === 'commit' && full === base;
   } catch { return false; }
 }
-async function anchorsInCommit(repo: string, base: string, anchors: string[]): Promise<string | null> {
+export async function anchorsInCommit(repo: string, base: string, anchors: string[]): Promise<string | null> {
   for (const anchor of anchors) {
     let output = '';
     try { output = await git(repo, ['ls-tree', '-z', base, '--', anchor]); }
@@ -173,10 +173,8 @@ async function inspectCandidate(repo: string, base: string, files: HandoffFiles,
   };
 }
 
-// 从同一道事务读屏障里的台账、说明和胶囊判断唯一的下一项。allowDraft 不为真时不读草稿。
-export async function readNextQueuePlanningCandidate(repo: string, base: string, allowDraft: boolean): Promise<QueuePlanningResult> {
-  if (typeof repo !== 'string' || !repo || typeof base !== 'string' || typeof allowDraft !== 'boolean') return blocked(null, '核对范围无效。');
-  const files = await loadHandoffFiles(repo);
+// 预检复用同一次读到的台账、说明和胶囊。顺序、权威诊断、提交核对和草稿提示与公开入口一致。
+export async function selectQueuePlanningCandidate(repo: string, base: string, allowDraft: boolean, files: HandoffFiles): Promise<QueuePlanningResult> {
   const report = assembleHandoff(files);
   const stopped = globalBlock(report);
   if (stopped) return stopped;
@@ -184,4 +182,10 @@ export async function readNextQueuePlanningCandidate(repo: string, base: string,
   if (!collected.ok) return collected.result;
   if (!collected.candidates.length) return blocked(null, '没有前置已经通过的下一项。');
   return inspectCandidate(repo, base, files, report, collected.candidates[0]);
+}
+
+// 从同一道事务读屏障里的台账、说明和胶囊判断唯一的下一项。allowDraft 不为真时不读草稿。
+export async function readNextQueuePlanningCandidate(repo: string, base: string, allowDraft: boolean): Promise<QueuePlanningResult> {
+  if (typeof repo !== 'string' || !repo || typeof base !== 'string' || typeof allowDraft !== 'boolean') return blocked(null, '核对范围无效。');
+  return selectQueuePlanningCandidate(repo, base, allowDraft, await loadHandoffFiles(repo));
 }

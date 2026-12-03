@@ -5,12 +5,13 @@ import { lstat, mkdir, readdir, readFile, readlink, symlink, writeFile } from 'n
 import { dirname, join, relative } from 'node:path';
 import type { TestContext } from 'node:test';
 import { context } from './helpers.ts';
+import { previewInitialCapsuleWrites } from '../src/core/lead-capsule.ts';
 import { readNextQueuePlanningCandidate } from '../src/core/queue-planning.ts';
 import type { QueuePlanningResult } from '../src/core/queue-planning.ts';
 import { readHandoffReport } from '../src/core/task-plan.ts';
 import {
   CAPSULE_SECTIONS, MAX_ACCEPTANCE_ITEMS, MAX_SPEC_BYTES, MAX_VERIFICATION_COMMANDS, TASK_SECTIONS,
-  capsuleFingerprint, parseTaskSpec, strictDraftFacts,
+  assembleHandoff, capsuleFingerprint, loadHandoffFiles, parseTaskList, parseTaskSpec, strictDraftFacts,
 } from '../src/core/task-plan.ts';
 
 type Repo = Awaited<ReturnType<typeof context>>;
@@ -38,10 +39,11 @@ function specText(id: string, fields: { status?: string; priority?: string; diff
     ...(fields.header ? [fields.header] : []), '',
     ...names.flatMap(name => [`## ${name}`, '', sections[name] ?? '见长期规划。', ''])].join('\n');
 }
-function capsule(id: string, fields: { attempt?: string; priority?: string; anchor?: string; state?: string } = {}): string {
+function capsule(id: string, fields: { attempt?: string; priority?: string; anchor?: string; state?: string; allowlist?: string } = {}): string {
   const attempt = fields.attempt ?? '01';
   const anchor = fields.anchor ?? 'src/marker.ts';
-  const body = (name: string) => name.startsWith('源码锚点') ? `1. \`${anchor}\` — 起点里的文件。` : '核对这一项。';
+  const body = (name: string) => name.startsWith('源码锚点') ? `1. \`${anchor}\` — 起点里的文件。`
+    : name === '修改白名单' && fields.allowlist ? fields.allowlist : '核对这一项。';
   return [`# Execution Capsule — ${id} / attempt-${attempt}`, '', '- handoff_contract: `1`', '- capsule_schema: `2`',
     `- dispatch_state: \`${fields.state ?? 'READY'}\``, `- planning_source: \`docs/tasks/${id}.md\``, `- task_id: \`${id}\``,
     `- attempt: \`${attempt}\``, '- revision_reason: `initial`', `- priority: \`${fields.priority ?? 'P1'}\``,
@@ -71,6 +73,16 @@ async function treeHash(root: string): Promise<string> {
   };
   await walk(root);
   return hash.digest('hex');
+}
+const ALLOW = '- `src/marker.ts`\n- max_modified_files: `1`';
+async function keepQuiet<T>(c: Repo, run: () => Promise<T>): Promise<T> {
+  const before = await treeHash(c.repo);
+  const head = await c.git(['rev-parse', 'HEAD']);
+  try { return await run(); }
+  finally {
+    assert.equal(await treeHash(c.repo), before);
+    assert.equal(await c.git(['rev-parse', 'HEAD']), head);
+  }
 }
 async function observe(c: Repo, base: string, allowDraft: boolean) {
   const before = await treeHash(c.repo);
@@ -504,4 +516,96 @@ test('草稿难度无法识别时拒绝，另一任务的局部审查仍不挡�
   assert.equal(selected.hints.ok, true);
   assert.equal(selected.hints.facts.fileLimit, 1);
   assert.equal(selected.spec.fingerprint, capsuleFingerprint(spec));
+});
+
+test('缺可选段落或提示失败的草稿仍能核对首轮说明，且不写仓库', async t => {
+  const cases = [
+    specText('TASK-001', { status: 'DRAFT', priority: 'P1', contractSections: true, omit: ['精确锚点', '执行边界', '执行者验证', '已知基线'] }),
+    specText('TASK-001', { status: 'DRAFT', priority: 'P1', contractSections: true, sections: { '精确锚点': '1. `src/missing.ts` — 不在起点。' } }),
+  ];
+  for (const spec of cases) {
+    const { c, base } = await commitAnchor(t);
+    const list = taskList([{ id: 'TASK-001', status: 'DRAFT', priority: 'P1' }]);
+    const cap = capsule('TASK-001', { allowlist: ALLOW });
+    await writeTree(c.repo, { 'docs/TASK_LIST.md': list, 'docs/tasks/TASK-001.md': spec });
+    const writes = await keepQuiet(c, async () => {
+      const seen = await readNextQueuePlanningCandidate(c.repo, base, true);
+      assert.equal(seen.outcome, 'selected');
+      assert.equal(seen.kind, 'draft');
+      if (seen.outcome === 'selected' && seen.kind === 'draft') {
+        assert.equal(seen.hints.ok, false);
+        assert.equal(seen.taskId, 'TASK-001');
+      }
+      return previewInitialCapsuleWrites(c.repo, 'TASK-001', base, capsuleFingerprint(spec), cap);
+    });
+    assert.deepEqual(writes.map(item => item.rel), [
+      'docs/TASK_LIST.md', 'docs/tasks/TASK-001.md', 'docs/execution/TASK-001/attempt-01.md',
+    ]);
+    assert.equal(writes[0].before, list);
+    assert.equal(writes[1].before, spec);
+    assert.equal(writes[1].after, spec.replace('- status: `DRAFT`', '- status: `READY`').replace('- current_attempt: `none`', '- current_attempt: `01`'));
+    assert.equal(writes[2].before, null);
+    assert.equal(writes[2].after, cap);
+    const rows = parseTaskList(writes[0].after);
+    assert.equal(rows[0]?.status, 'READY');
+    assert.equal(rows[0]?.attempt, '01');
+    assert.equal(rows[0]?.depsText, 'none');
+    assert.equal(await readFile(join(c.repo, 'docs/TASK_LIST.md'), 'utf8'), list);
+    assert.equal(await readFile(join(c.repo, 'docs/tasks/TASK-001.md'), 'utf8'), spec);
+    await assert.rejects(readFile(join(c.repo, 'docs/execution/TASK-001/attempt-01.md'), 'utf8'));
+    const loaded = await loadHandoffFiles(c.repo);
+    const projected = { ...loaded, listText: writes[0].after,
+      specs: loaded.specs.map(file => file.rel === writes[1].rel ? { ...file, text: writes[1].after } : file),
+      capsules: [...loaded.capsules, { rel: writes[2].rel, text: writes[2].after }] };
+    assert.deepEqual(assembleHandoff(projected).dispatchable, ['TASK-001']);
+    const again = await readNextQueuePlanningCandidate(c.repo, base, true);
+    assert.equal(again.outcome, 'selected');
+    assert.equal(again.kind, 'draft');
+  }
+});
+
+test('过期指纹或首选变化时拒绝，且不写仓库', async t => {
+  const stale = await commitAnchor(t);
+  const spec = specText('TASK-001', { status: 'DRAFT', priority: 'P1', contractSections: true });
+  const cap = capsule('TASK-001', { allowlist: ALLOW });
+  await writeTree(stale.c.repo, {
+    'docs/TASK_LIST.md': taskList([{ id: 'TASK-001', status: 'DRAFT', priority: 'P1' }]),
+    'docs/tasks/TASK-001.md': spec,
+  });
+  await keepQuiet(stale.c, () => assert.rejects(
+    () => previewInitialCapsuleWrites(stale.c.repo, 'TASK-001', stale.base, 'f'.repeat(64), cap),
+    /指纹已经变化/));
+
+  const moved = await commitAnchor(t);
+  const second = specText('TASK-001', { status: 'DRAFT', priority: 'P1', contractSections: true });
+  await writeTree(moved.c.repo, {
+    'docs/TASK_LIST.md': taskList([
+      { id: 'TASK-001', status: 'DRAFT', priority: 'P1' },
+      { id: 'TASK-002', status: 'DRAFT', priority: 'P0' },
+    ]),
+    'docs/tasks/TASK-001.md': second,
+    'docs/tasks/TASK-002.md': specText('TASK-002', { status: 'DRAFT', priority: 'P0', contractSections: true }),
+  });
+  await keepQuiet(moved.c, () => assert.rejects(
+    () => previewInitialCapsuleWrites(moved.c.repo, 'TASK-001', moved.base, capsuleFingerprint(second), cap),
+    /当前下一项已经是 TASK-002/));
+});
+
+test('无效胶囊、白名单或锚点会被拒绝，且不写仓库', async t => {
+  const { c, base } = await commitAnchor(t);
+  const spec = specText('TASK-001', { status: 'DRAFT', priority: 'P1', contractSections: true });
+  await writeTree(c.repo, {
+    'docs/TASK_LIST.md': taskList([{ id: 'TASK-001', status: 'DRAFT', priority: 'P1' }]),
+    'docs/tasks/TASK-001.md': spec,
+  });
+  const fingerprint = capsuleFingerprint(spec);
+  const reject = (text: string, reason: RegExp) => keepQuiet(c, () => assert.rejects(
+    () => previewInitialCapsuleWrites(c.repo, 'TASK-001', base, fingerprint, text), reason));
+  await reject(capsule('TASK-001', { attempt: '02', allowlist: ALLOW }), /轮次 01/);
+  await reject(capsule('TASK-001', { priority: 'P0', allowlist: ALLOW }), /优先级或难度/);
+  await reject(capsule('TASK-001', { allowlist: ALLOW }).replace('## 明确非目标\n\n核对这一项。\n', ''), /缺少章节/);
+  await reject(capsule('TASK-001', { allowlist: '- `../secret.ts`\n- max_modified_files: `1`' }), /修改白名单/);
+  await writeTree(c.repo, { 'src/later.ts': 'only-worktree\n' });
+  await reject(capsule('TASK-001', { anchor: 'src/later.ts', allowlist: ALLOW }), /工作区里的同名文件不算/);
+  assert.equal(await readFile(join(c.repo, 'docs/tasks/TASK-001.md'), 'utf8'), spec);
 });

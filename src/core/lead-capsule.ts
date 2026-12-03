@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { assembleHandoff, capsuleFingerprint, contractMetadata, parseTaskList, sourceAnchors, loadHandoffFiles } from './task-plan.ts';
+import { assembleHandoff, capsuleFingerprint, contractMetadata, parseTaskList, sourceAnchors, loadHandoffFiles, strictCapsuleAllowlist } from './task-plan.ts';
+import { anchorsInCommit, selectQueuePlanningCandidate } from './queue-planning.ts';
 import { commitPlanningFiles, replayPlanningFiles, planningRegistryFingerprint } from './planning-transaction.ts';
 import type { HandoffFiles, SplitRelation } from './task-plan.ts';
 import type { ProjectClaim, PlanningWrite } from './planning-transaction.ts';
@@ -423,4 +424,50 @@ export async function compileSplitCorrection(runId:string,childId:string){
   const files=await loadHandoffFiles(run.repo),actual=files.capsules.find(c=>c.rel===child.cap.rel);
   if(actual?.text!==child.cap.text)throw new Error('集团子来源已变化。');
   return compileCapsules({files,taskId:childId,currentAttempt:child.cap.attempt,candidate:child.patch!,replyText:proof.text,findingIds:[`F-${child.cap.attempt}`]},splitCorrectionAuthority);
+}
+
+// 只读核对当前首位草稿的首轮执行说明。草稿 hints 只供准备参考，不参与准入。
+// 返回台账、任务说明和首轮胶囊三份待发布变更；不写仓库、不授权、不领取。
+export async function previewInitialCapsuleWrites(repo: string, taskId: string, base: string, specFingerprint: string, capsuleText: string): Promise<PlanningWrite[]> {
+  if (typeof repo !== 'string' || !repo || typeof taskId !== 'string' || !/^TASK-\d{1,30}$/.test(taskId)
+    || typeof base !== 'string' || typeof specFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(specFingerprint)
+    || typeof capsuleText !== 'string' || !capsuleText.trim()) throw new Error('首轮核对范围无效。');
+  const files = await loadHandoffFiles(repo);
+  const picked = await selectQueuePlanningCandidate(repo, base, true, files);
+  if (picked.outcome !== 'selected' || picked.kind !== 'draft' || picked.taskId !== taskId) {
+    if (picked.outcome === 'blocked') throw new Error(picked.reason);
+    if (picked.outcome === 'selected' && picked.taskId !== taskId) throw new Error(`当前下一项已经是 ${picked.taskId}，不是 ${taskId}。`);
+    throw new Error(`${taskId} 当前不是待核对的草稿。`);
+  }
+  const spec = files.specs.find(file => file.rel === picked.spec.rel);
+  if (!spec || files.listText === null) throw new Error(`找不到 ${taskId} 的任务说明或台账。`);
+  if (capsuleFingerprint(spec.text) !== specFingerprint) throw new Error('任务说明指纹已经变化，不能按过期说明核对。');
+  const specMeta = contractMetadata(spec.text), capMeta = contractMetadata(capsuleText);
+  if (capMeta.task_id !== taskId || capMeta.dispatch_state !== 'READY' || capMeta.attempt !== '01' || capMeta.revision_reason !== 'initial') {
+    throw new Error('首轮执行说明必须是该任务的 READY、轮次 01、修订原因 initial。');
+  }
+  if (capMeta.priority !== specMeta.priority || capMeta.difficulty !== specMeta.difficulty) throw new Error('首轮执行说明的优先级或难度和任务说明不一致。');
+  buildLeadReviewPacket({ event: 'completed', capsule: { taskId, attempt: '01', text: capsuleText }, candidate: '0'.repeat(64),
+    report: null, diffSummary: null, activity: null, verification: null,
+    budget: { minutesLeft: 0, attemptsLeft: 0, nodesLeft: 0, usageTokensLeft: null } });
+  if (!strictCapsuleAllowlist(capsuleText)) throw new Error('修改白名单不符合既有规则。');
+  const gitProblem = await anchorsInCommit(repo, base, sourceAnchors(capsuleText));
+  if (gitProblem) throw new Error(gitProblem);
+  const listAfter = editIndex(files.listText, taskId, '01');
+  const specAfter = editMetadata(spec.text, { status: 'READY', current_attempt: '01' });
+  const rel = capPath(taskId, '01');
+  const projected: HandoffFiles = { ...files, listText: listAfter,
+    specs: files.specs.map(file => file.rel === spec.rel ? { ...file, text: specAfter } : file),
+    capsules: [...files.capsules, { rel, text: capsuleText }] };
+  const report = assembleHandoff(projected);
+  try { noErrors(projected, taskId, true); }
+  catch {
+    const problem = report.diagnostics.find(item => item.severity === 'error' && (item.taskId === null || item.taskId === taskId));
+    throw new Error(problem?.message ?? `${taskId} 投影后不在可派发名单里。`);
+  }
+  return [
+    { rel: 'docs/TASK_LIST.md', before: files.listText, after: listAfter },
+    { rel: spec.rel, before: spec.text, after: specAfter },
+    { rel, before: null, after: capsuleText },
+  ];
 }
