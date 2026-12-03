@@ -29,6 +29,8 @@ export const MAX_ACCEPTANCE_CHARS = 200;    // 单条验收上限
 export const MAX_EXECUTION_FILES = 20;
 export const MAX_EXECUTION_ITEMS = 12;
 export const MAX_EXECUTION_ITEM_CHARS = 240;
+// 定向验证最多 5 条。严格核对超限时整份拒绝，不能截成前 5 条。
+export const MAX_VERIFICATION_COMMANDS = 5;
 
 export type ExecutionContract = {
   files: string[];
@@ -819,6 +821,24 @@ export type OfflineQueuePreview = { executable: false; reason: 'closed' | 'inval
   candidates: OfflineQueueCandidate[];
   writeSetReview?: { parallel: false; sharedResources: 'unproven'; truncated: boolean;
     contracts: OfflineQueueCandidate[]; unprovenTasks: string[]; conflicts: { left: string; right: string }[] } };
+// 离线队列和首轮核对共用白名单：每一行只能是引用路径或唯一上限，超限、越界和歧义整份拒绝。
+export function strictCapsuleAllowlist(text: string): string[] | null {
+  const lines = section(text, '修改白名单').map(line => line.trim()).filter(Boolean);
+  const paths: string[] = [];
+  let max: number | undefined;
+  let bad = false;
+  for (const line of lines) {
+    const limit = /^- max_modified_files: `([1-9]\d*)`$/.exec(line);
+    const file = /^- `([^`]+)`$/.exec(line);
+    if (limit && max === undefined) max = Number(limit[1]);
+    else if (file) paths.push(file[1]);
+    else bad = true;
+  }
+  if (bad || !paths.length || max === undefined || max > 20 || paths.length > max
+    || paths.some(p => p.length > 240 || /[\\:*?\[\]{}\x00-\x20\x7f]/.test(p) || p.startsWith('/') || p.split('/').some(x => !x || x === '.' || x === '..'))
+    || new Set(paths.map(p => p.toLowerCase())).size !== paths.length) return null;
+  return paths;
+}
 function offlineQueuePreview(files: HandoffFiles, report: HandoffReport, input: OfflineQueueInput): OfflineQueuePreview {
   const empty = (reason: OfflineQueuePreview['reason']): OfflineQueuePreview => ({ executable: false, reason, candidates: [] });
   const g = input?.grant;
@@ -855,18 +875,8 @@ function offlineQueuePreview(files: HandoffFiles, report: HandoffReport, input: 
     const task = report.tasks.find(t => t.id === id)!;
     const rel = `docs/execution/${id}/attempt-${task.currentAttempt}.md`, cap = files.capsules.find(c => c.rel === rel);
     if (!cap) { unproven(id); continue; }
-    const lines = section(cap.text, '修改白名单').map(line => line.trim()).filter(Boolean);
-    const paths: string[] = []; let max: number | undefined; let bad = false;
-    for (const line of lines) {
-      const limit = /^- max_modified_files: `([1-9]\d*)`$/.exec(line);
-      const file = /^- `([^`]+)`$/.exec(line);
-      if (limit && max === undefined) max = Number(limit[1]);
-      else if (file) paths.push(file[1]);
-      else bad = true;
-    }
-    if (bad || !paths.length || max === undefined || max > 20 || paths.length > max
-      || paths.some(p => p.length > 240 || /[\\:*?\[\]{}\x00-\x20\x7f]/.test(p) || p.startsWith('/') || p.split('/').some(x => !x || x === '.' || x === '..'))
-      || new Set(paths.map(p => p.toLowerCase())).size !== paths.length) { unproven(id); continue; }
+    const paths = strictCapsuleAllowlist(cap.text);
+    if (!paths) { unproven(id); continue; }
     const candidate = { taskId: id, attempt: task.currentAttempt, capsule: rel, fingerprint: capsuleFingerprint(cap.text), files: paths };
     selected ??= candidate;
     if (contracts.length < 20) contracts.push(candidate); else truncated = true;
@@ -932,6 +942,157 @@ export function sourceAnchors(text: string): string[] {
   if (!found.length) throw new Error('执行说明没有列出源码锚点。');
   if (items.length > MAX_ANCHOR_FILES) throw new Error(`源码锚点最多 ${MAX_ANCHOR_FILES} 个，现在列了 ${items.length} 个。`);
   return found;
+}
+
+export type StrictDraftFacts = {
+  goal: string;
+  acceptance: string[];
+  anchors: string[];
+  files: string[];
+  fileLimit: number;
+  verification: string[];
+  baseline: string[];
+};
+const DRAFT_FACT_SECTIONS = ['业务结果', '验收标准', '精确锚点', '执行边界', '执行者验证', '已知基线'] as const;
+
+// 宽松的 executionContract 会丢掉非法路径、截断超限条目，只给旧界面显示。
+// 严格提取的材料和缺项只供起草胶囊参考，派发资格由正式胶囊和可派发名单决定。
+export function strictDraftFacts(text: string): { ok: true; facts: StrictDraftFacts } | { ok: false; reason: string } {
+  const names = sectionNames(text);
+  const seen = new Set<string>();
+  for (const name of names) {
+    if (seen.has(name)) return { ok: false, reason: `章节“${name}”重复，不能部分接受。` };
+    seen.add(name);
+  }
+  const pending = undecidedFact(text);
+  if (pending) return { ok: false, reason: pending };
+  const missing = DRAFT_FACT_SECTIONS.filter(name => !names.includes(name));
+  if (missing.length) return { ok: false, reason: `缺少${missing.join('、')}，不能部分接受。` };
+  const goal = collapsed(section(text, '业务结果').join(' '));
+  if (!goal) return { ok: false, reason: '业务结果没有明确内容。' };
+  if ([...goal].length > MAX_GOAL_CHARS) return { ok: false, reason: `业务结果超过 ${MAX_GOAL_CHARS} 字，不能截断接受。` };
+  const acceptance = strictNumbered(section(text, '验收标准'), '验收标准', MAX_ACCEPTANCE_ITEMS, MAX_ACCEPTANCE_CHARS);
+  if (!acceptance.ok) return acceptance;
+  const anchorItems = section(text, '精确锚点').map(line => line.trim()).filter(Boolean);
+  let anchors: string[];
+  try {
+    anchors = sourceAnchors(`## ${ANCHOR_SECTION}\n${anchorItems.join('\n')}\n`);
+  } catch (error) {
+    return { ok: false, reason: `精确锚点：${error instanceof Error ? error.message : String(error)}` };
+  }
+  if (anchors.length !== anchorItems.length || ambiguousPaths(anchors)) return { ok: false, reason: '精确锚点有重复或歧义，不能部分接受。' };
+  const boundary = strictBoundary(section(text, '执行边界'));
+  if (!boundary.ok) return boundary;
+  const verification = strictVerification(section(text, '执行者验证'));
+  if (!verification.ok) return verification;
+  const baseline = strictBullets(section(text, '已知基线'), '已知基线', MAX_EXECUTION_ITEMS);
+  if (!baseline.ok) return baseline;
+  return { ok: true, facts: { goal, acceptance: acceptance.items, anchors, files: boundary.files, fileLimit: boundary.fileLimit, verification: verification.commands, baseline: baseline.items } };
+}
+function collapsed(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+function undecidedFact(text: string): string | null {
+  for (const name of sectionNames(text)) {
+    const lines = section(text, name);
+    if (lines.some(line => line.includes('待确认') || line.trim() === '未定' || line.trim() === '未定。')) return `${name}仍标为待确认，不能当成完整事实。`;
+  }
+  return text.includes('待确认') ? '任务说明仍标为待确认，不能当成完整事实。' : null;
+}
+function strictNumbered(lines: string[], label: string, maxItems: number, maxChars: number): { ok: true; items: string[] } | { ok: false; reason: string } {
+  const items: string[] = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const match = /^\s*\d+\s*[.、)]\s*(.+?)\s*$/.exec(line);
+    if (!match) return { ok: false, reason: `${label}有无法识别的条目，不能部分接受。` };
+    const item = collapsed(match[1].replace(/`/g, ''));
+    if (!item) return { ok: false, reason: `${label}有空条目，不能部分接受。` };
+    if ([...item].length > maxChars) return { ok: false, reason: `${label}超过 ${maxChars} 字，不能截断接受。` };
+    items.push(item);
+  }
+  if (!items.length) return { ok: false, reason: `${label}没有明确内容。` };
+  if (items.length > maxItems) return { ok: false, reason: `${label}超过 ${maxItems} 条，不能截断接受。` };
+  return { ok: true, items };
+}
+function strictBullets(lines: string[], label: string, maxItems: number): { ok: true; items: string[] } | { ok: false; reason: string } {
+  const items: string[] = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const match = /^\s*[-*]\s+(.+?)\s*$/.exec(line);
+    if (!match) return { ok: false, reason: `${label}有无法识别的条目，不能部分接受。` };
+    const item = collapsed(match[1].replace(/`/g, ''));
+    if (!item) return { ok: false, reason: `${label}有空条目，不能部分接受。` };
+    if ([...item].length > MAX_EXECUTION_ITEM_CHARS) return { ok: false, reason: `${label}超过 ${MAX_EXECUTION_ITEM_CHARS} 字，不能截断接受。` };
+    items.push(item);
+  }
+  if (!items.length) return { ok: false, reason: `${label}没有明确内容。` };
+  if (items.length > maxItems) return { ok: false, reason: `${label}超过 ${maxItems} 条，不能截断接受。` };
+  return { ok: true, items };
+}
+function unambiguousFile(path: string): string | null {
+  if (path.normalize('NFC') !== path || !ANCHOR_FILES.test(path)) return null;
+  if (path.split('/').includes('..') || path.split('/').includes('.')) return null;
+  return path;
+}
+function ambiguousPaths(files: string[]): boolean {
+  const keys = files.map(file => file.toLowerCase());
+  if (new Set(keys).size !== keys.length) return true;
+  for (let i = 0; i < keys.length; i++) for (let j = i + 1; j < keys.length; j++) {
+    if (keys[i].startsWith(keys[j] + '/') || keys[j].startsWith(keys[i] + '/')) return true;
+  }
+  return false;
+}
+function quotedFileList(body: string): string[] | null {
+  const spans: string[] = [];
+  let rest = body.trim();
+  while (rest.length) {
+    const item = /^`([^`]+)`/.exec(rest);
+    if (!item) return null;
+    spans.push(item[1].trim());
+    rest = rest.slice(item[0].length).replace(/^\s+/, '');
+    if (!rest.length) break;
+    const sep = /^[、,，]\s*/.exec(rest);
+    if (!sep) return null;
+    rest = rest.slice(sep[0].length).replace(/^\s+/, '');
+    if (!rest.length) return null;
+  }
+  return spans.length ? spans : null;
+}
+function strictBoundary(lines: string[]): { ok: true; files: string[]; fileLimit: number } | { ok: false; reason: string } {
+  const kept = lines.filter(line => line.trim());
+  const modify = kept.filter(line => /^\s*[-*]\s*可修改\s*[:：]/.test(line));
+  const limits = kept.filter(line => /修改文件上限\s*[:：]/.test(line));
+  if (modify.length !== 1 || limits.length !== 1 || kept.length !== 2) return { ok: false, reason: '执行边界必须只写可修改文件和修改文件上限，不能部分接受。' };
+  const spans = quotedFileList(modify[0].replace(/^\s*[-*]\s*可修改\s*[:：]\s*/, ''));
+  if (!spans) return { ok: false, reason: '可修改列表有未引用的路径、缺配对反引号或无效分隔，不能部分接受。' };
+  const files: string[] = [];
+  for (const span of spans) {
+    const file = unambiguousFile(span);
+    if (!file) return { ok: false, reason: `可修改路径不是不含歧义的仓库相对文件：${span}` };
+    files.push(file);
+  }
+  if (ambiguousPaths(files)) return { ok: false, reason: '可修改路径有歧义，不能部分接受。' };
+  const limitMatch = /修改文件上限\s*[:：]\s*([0-9]+)\s*$/.exec(limits[0].trim());
+  const raw = limitMatch ? Number(limitMatch[1]) : Number.NaN;
+  if (!limitMatch || !Number.isInteger(raw) || raw < 1 || raw > MAX_EXECUTION_FILES) return { ok: false, reason: '修改文件上限无法确定，不能部分接受。' };
+  if (files.length > raw) return { ok: false, reason: '可修改文件超过上限，不能截断接受。' };
+  return { ok: true, files, fileLimit: raw };
+}
+function strictVerification(lines: string[]): { ok: true; commands: string[] } | { ok: false; reason: string } {
+  const commands: string[] = [];
+  let fenced = false;
+  let sawFence = false;
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) { fenced = !fenced; sawFence = true; continue; }
+    if (!line.trim()) continue;
+    if (!fenced) return { ok: false, reason: '执行者验证只能保留代码块里的命令文字，不能部分接受。' };
+    const item = line.trim();
+    if ([...item].length > MAX_EXECUTION_ITEM_CHARS || /[\x00-\x1f\x7f-\x9f]/u.test(item)) return { ok: false, reason: '执行者验证有超限或无法原样保留的命令，不能截断接受。' };
+    commands.push(item);
+  }
+  if (!sawFence || fenced || !commands.length) return { ok: false, reason: '执行者验证没有完整的命令文字。' };
+  if (commands.length > MAX_VERIFICATION_COMMANDS) return { ok: false, reason: `执行者验证超过 ${MAX_VERIFICATION_COMMANDS} 条，不能截断接受。` };
+  return { ok: true, commands };
 }
 
 // 派发正文的唯一来源：校验通过的当前 Execution Capsule 原文。
