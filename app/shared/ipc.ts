@@ -1,4 +1,4 @@
-import type { QueueConsent, QueueConsentScope } from '../../src/core/queue-consent.ts';
+import type { QueueActivation, QueueConsent, QueueConsentScope } from '../../src/core/queue-consent.ts';
 import type { View } from '../../src/core/view-types.ts';
 import type { ProjectCheck } from '../../src/core/project-check.ts';
 import type { WorkersPolicy } from '../../src/core/policy.ts';
@@ -152,7 +152,7 @@ export type XaBridge = {
   // 路径不合法或仓库里没有就报中文原因。窗口没有打开任意文件的入口。
   planOpenSpec(input: PlanSpecInput): Promise<void>;
   queueConsentRead(): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
-  queueConsentRecord(input: { confirmed: true; request: string; scope: QueueConsentScope }): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
+  queueConsentRecord(input: { confirmed: true; request: string; scope: QueueConsentScope; activation?: QueueActivation }): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
   queueConsentRevoke(id: string): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
   autopilotStart(input: AutopilotInput): Promise<string>;
   autopilotStop(id: string): Promise<void>;
