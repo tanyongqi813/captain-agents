@@ -85,6 +85,7 @@
 | [TASK-080](tasks/TASK-080.md) | 冻结与重建验收补丁 | PASSED_WITH_NOTES | P1 | High | TASK-079 | none |
 | [TASK-081](tasks/TASK-081.md) | 无人看守队列的项目级领取 | PASSED_WITH_NOTES | P1 | High | TASK-079 | none |
 | [TASK-082](tasks/TASK-082.md) | 无人看守草稿规划的负责人回包 | PASSED_WITH_NOTES | P1 | Medium | TASK-079 | none |
+| [TASK-083](tasks/TASK-083.md) | 核对桌面冒烟测试的桥接口清单 | PASSED | P1 | Low | TASK-078 | none |
 
 ## 当前阶段
 
