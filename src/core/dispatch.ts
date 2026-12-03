@@ -2,7 +2,7 @@ import { checkListed, listedProviders } from './listed.ts';
 import { backgroundEnvironment, nodeCommand } from './node-runtime.ts';
 import { processSince, backgroundSpawn, samePath } from './platform.ts';
 import { spawn } from 'node:child_process';
-import { open, realpath } from 'node:fs/promises';
+import { open, readFile, realpath } from 'node:fs/promises';
 import { join, resolve, basename, extname } from 'node:path';
 import { paths, jobDir } from './paths.ts';
 import { withLock, writeJson, writeAtomic } from './fsx.ts';
@@ -33,10 +33,13 @@ import { reserveMoney, observeMoney } from './money-budget.ts';
 import { readDeepseekRuntimeSettings } from './settings.ts';
 import { deepseekCredentialVersion } from './deepseek-credentials.ts';
 import { claudeEnvironment } from './claude-credentials.ts';
+import type { QueueDraftIntent, QueueDraftJob } from './queue-planner.ts';
+import { currentLeadCapsule } from './lead-runtime.ts';
 
 // team：小队派的队员（docs/design-team.md），记进任务记录，看板据此画进小队卡。
 // plan：从项目任务规划派发的追溯元数据（docs/tasks/TASK-006.md），由规划派发入口下发，写进任务记录。
 export type RunOptions = { expectedNetwork?: boolean; who: string[]; project?: string; base?: string; kind?: string; title?: string; summary?: string; ro?: boolean; force?: boolean; dirtyOk?: boolean; dirtyAllow?: string[]; real?: boolean | string; team?: { id: string; role: 'writer' | 'reviewer' }; worktree?: string; chat?: { id: string }; plan?: { taskId: string; spec: string }; autopilot?: { run: string; token: string }; autopilotRole?: 'writer' | 'reviewer';
+  queueDraft?: QueueDraftIntent;
   verifiedPlanningState?: () => Promise<string[]>;
   // 规划派发专用（TASK-025）：派发正文来自这一轮的 Execution Capsule，起点必须已经包含同一份原文和它明列的源码锚点。
   // snapshot（ADR-004，TASK-028 F-03）：显式携带且校验通过的不可变规划快照引用可以代替“Capsule 已进入 Git base”；
@@ -105,6 +108,43 @@ export async function launch(job: Job, cli: string) {
   } finally { await fd.close(); }
 }
 export async function dispatch(file: string, options: RunOptions, start: typeof launch = launch): Promise<Job[]> {
+  return dispatchWithPlanning(file, options, start, false);
+}
+
+// 已领取纠偏的专用入口。普通队列派发继续拒绝调用方提供的脏路径例外。
+export async function dispatchClaimedQueueWriter(file: string, options: RunOptions): Promise<Job[]> {
+  return dispatchWithPlanning(file, options, launch, true);
+}
+
+async function dispatchWithPlanning(file: string, options: RunOptions, start: typeof launch, correction: boolean): Promise<Job[]> {
+  const queueRun = options.autopilot ? await (await import('./autopilot.ts')).readAutopilot(options.autopilot.run).then(run => run.queue ? run : undefined,
+    error => { if (options.autopilotRole) throw error; return undefined; }) : undefined;
+  const queue = queueRun ? await import('./queue-runtime.ts') : undefined;
+  if (correction) {
+    const planning = queueRun?.action?.planning, lead = queueRun?.flow?.lead;
+    const capsule = lead && currentLeadCapsule(lead);
+    if (!queueRun || queueRun.network || !capsule || planning?.stage !== 'starting' || !planning.fallback
+      || (planning.sessionRefusal?.job !== planning.fallback && planning.restart?.job !== planning.fallback)
+      || options.autopilotRole !== 'writer' || options.queueDraft || options.ro || options.expectedNetwork !== false
+      || options.dirtyAllow?.length !== 1 || options.dirtyAllow[0] !== capsule.rel || !options.verifiedPlanningState
+      || options.capsule?.rel !== capsule.rel || options.capsule.fingerprint !== planning.capsule || !options.capsule.snapshot) {
+      throw new Error('队列纠偏派发的领取或脏路径证据不符。');
+    }
+  }
+  if (queueRun && (!queueRun.action || options.autopilot?.token !== queueRun.action.token || !options.autopilotRole
+    || options.dirtyOk || options.force || !correction && (options.dirtyAllow || options.verifiedPlanningState))) throw new Error('队列派发参数与运行绑定不符。');
+  const draft = options.queueDraft;
+  const planner = draft ? await import('./queue-planner.ts') : undefined;
+  if (draft && planner) {
+    if (options.ro !== true || options.autopilot || options.chat || options.team || options.worktree || options.force
+      || options.dirtyOk || options.dirtyAllow || options.verifiedPlanningState) throw new Error('首轮规划必须使用独立的只读派发。');
+    await planner.withQueueDraftLaunch(draft, options.who, async record => {
+      if (options.project !== draft.project || options.base !== record.base || options.expectedNetwork !== record.network
+        || options.plan?.taskId !== record.packet.taskId || await readFile(file, 'utf8') !== record.packet.prompt) {
+        throw new Error('首轮规划题目、权限或起点与登记不符。');
+      }
+    });
+  }
   const realCheck = initialRealCheck(options.real);
   const summary = typeof options.summary === 'string' ? options.summary.trim() : '';
   if (!summary) throw new Error('请用 --summary 写一两句给主人看的‘要做什么’，用大白话，不写文件名和技术细节。');
@@ -150,10 +190,18 @@ export async function dispatch(file: string, options: RunOptions, start: typeof 
   // 主目录有没提交的改动时先拦下：选手的副本看不到它们，常见于负责人自己写了一半的骨架还没提交。
   // dirtyOk 仍是旧入口的总开关。dirtyAllow 只在权威重读结果上逐项忽略，其他脏文件照旧拒绝。
   const allow = dirtyAllowList(options.dirtyAllow);
-  const platformState = dirtyAllowList(await options.verifiedPlanningState?.());
+  const queueArtifacts = async () => new Set([
+    ...await (await import('./queue-runtime.ts')).queuePlanningArtifacts(project.repo),
+    ...(draft ? ['docs/.queue-draft-owner.json'] : []),
+  ]);
+  const readPlatformState = async () => new Set([
+    ...(queue || draft ? await queueArtifacts() : []),
+    ...dirtyAllowList(await options.verifiedPlanningState?.()),
+  ]);
+  const platformState = await readPlatformState();
   const found = await uncommitted(project);
-  if (options.verifiedPlanningState) {
-    const currentState = dirtyAllowList(await options.verifiedPlanningState());
+  if (options.verifiedPlanningState || queue || draft) {
+    const currentState = await readPlatformState();
     if ([...platformState].some(path => !currentState.has(path)) || currentState.size !== platformState.size) throw new Error('平台状态已变化，未派发。');
   }
   const dirty = options.dirtyOk ? [] : found.filter(path => !allow.has(path.replaceAll('\\', '/')) && !platformState.has(path.replaceAll('\\', '/')));
@@ -197,6 +245,12 @@ export async function dispatch(file: string, options: RunOptions, start: typeof 
   const jobs: Job[] = [];
   await withLock(join(paths().cache, 'dispatch'), async () => {
     const running = (await listJobs(true)).filter(active);
+    if (queueRun && (await listJobs(false)).some(job => job.autopilot?.run === queueRun.id && job.autopilot.token === options.autopilot!.token)) {
+      throw new Error('队列动作已登记任务，须认领原有证据。');
+    }
+    if (draft && (await listJobs(false) as QueueDraftJob[]).some(job => job.queueDraft?.token === draft.token)) {
+      throw new Error('规划请求已登记任务，须认领原有证据。');
+    }
     if (shared && running.some(j => j.autopilot?.run === options.autopilot?.run || samePath(j.worktree, shared.worktree))) throw new Error('自治执行还有选手在动手，请等待本轮结束。');
     if (chat && running.some(j => j.chat?.id === chat.id)) throw new Error('群里还有成员在动手，请等这一轮结束。');
     if (running.length + chosen.length > max) throw new Error(`同时最多跑 ${max} 件（设置 → 选手与模型 → 派活限制），现在已有 ${running.length} 件在跑或排队，本次要派 ${chosen.length} 件。${temporaryMax < limits.maxRunning ? '环境变量 XAGENTS_MAX_RUNNING 临时收紧了上限。' : ''}请等待结束、停止任务或在设置里调整上限；环境变量只能收紧。`);
@@ -204,7 +258,7 @@ export async function dispatch(file: string, options: RunOptions, start: typeof 
     try {
       for (const spec of chosen) {
         const id = await reserveJob(spec.who, file, now);
-        const job: Job = { id, batch, ...spec, project: project.name, repo: project.repo, base,
+        const job: QueueDraftJob = { id, batch, ...spec, project: project.name, repo: project.repo, base,
           ...(vendorOf(spec.who) === 'deepseek' ? { deepseekConnection: { ...deepseek, ...(money ? { money } : {}) }, deepseekBudgetGroup: moneyGroup } : {}),
           ...(vendorOf(spec.who) === 'deepseek' && credentialVersion ? { deepseekCredentialVersion: credentialVersion } : {}),
           worktree: shared?.worktree ?? chat?.worktree ?? await worktreePath(project, id), branch: shared?.branch ?? chat?.branch ?? `xa/${id}`, mode: options.ro ? 'read-only' : 'workspace-write',
@@ -215,6 +269,7 @@ export async function dispatch(file: string, options: RunOptions, start: typeof 
           ...(options.plan ? { plan: { ...options.plan } } : {}),
           ...(options.autopilot ? { autopilot: { ...options.autopilot } } : {}),
           ...(options.autopilotRole ? { autopilotRole: options.autopilotRole } : {}),
+          ...(draft ? { queueDraft: { ...draft } } : {}),
           kind, title, summary, state: 'queued', created: now.toISOString(), queuedBy: process.pid, queuedSince: processSince(process.pid) };
         await createJob(Object.assign(job, { quota_before: quota })); jobs.push(job);
         if (vendorOf(job.who) === 'deepseek' && money?.enabled) {
@@ -245,7 +300,7 @@ export async function dispatch(file: string, options: RunOptions, start: typeof 
       if (isolationOf(job.who) === 'cursor' && !process.env.XAGENTS_FAKE_WORKER) await checkCursorLogin();
       if (!chat && !shared) {
         await addWorktree(job);
-        await setup(job, project.setup, join(jobDir(job.id), 'setup.log'));
+        if (!draft) await setup(job, project.setup, join(jobDir(job.id), 'setup.log'));
       }
       if ((await readJob(job.id)).state !== 'queued') continue;
       const text = workerPrompt(baseText, job.who);
@@ -257,7 +312,22 @@ export async function dispatch(file: string, options: RunOptions, start: typeof 
         usePreparedRun(current, prepared);
         cli = prepared.entry;
       });
-      if (cli) await start(await readJob(job.id), cli);
+      if (cli && queueRun && queue) {
+        const entry = cli;
+        await queue.withQueueRun(queueRun, async () => {
+          const trusted = await readPlatformState();
+          if ((await uncommitted(project)).some(path => !allow.has(path.replaceAll('\\', '/')) && !trusted.has(path.replaceAll('\\', '/')))) throw new Error('主工作区出现未提交的人工改动。');
+          await queue.assertQueueActionJobs(queueRun, queueRun.action!, [job.id]);
+          await start(await readJob(job.id), entry);
+        }, queueRun.action);
+      } else if (cli && draft && planner) {
+        const entry = cli;
+        await planner.withQueueDraftLaunch(draft, options.who, async () => {
+          const trusted = await queueArtifacts();
+          if ((await uncommitted(project)).some(path => !trusted.has(path.replaceAll('\\', '/')))) throw new Error('主工作区出现未提交的人工改动。');
+          await start(await readJob(job.id), entry);
+        }, job.id);
+      } else if (cli) await start(await readJob(job.id), cli);
     } catch (error) {
       if (job.deepseekConnection?.money?.enabled && (await readJob(job.id)).state === 'queued') {
         await observeMoney(job.id, undefined, { read: 0, cached: 0, out: 0 }, true).catch(() => {});

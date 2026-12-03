@@ -1,12 +1,13 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, realpath, rename } from 'node:fs/promises';
+import { lstat, mkdir, readdir, realpath, rename } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { autopilotDir } from './autopilot-paths.ts';
 import { hasCode, readJson, retryBusy, writeJson } from './fsx.ts';
 import { samePath } from './platform.ts';
 import {
   assertQueuePlanningIdleLocked, assertQueuePlanningLockHeld, planningRegistryFingerprint,
-  queueProjectClaimPath, withQueuePlanningLock,
+  queueDraftOwnerPath, queueProjectClaimPath, withQueuePlanningLock,
 } from './planning-transaction.ts';
 import { withQueueActivation } from './queue-consent.ts';
 import type { QueueActivationBinding, QueueConsentRef } from './queue-consent.ts';
@@ -57,7 +58,7 @@ function invalidClaim() {
   return new Error('队列项目领取记录无效，保留现场。');
 }
 
-function checkedClaim(value: unknown, repo: string): QueueProjectClaim {
+export function checkedQueueClaim(value: unknown, repo: string): QueueProjectClaim {
   const c = value as QueueProjectClaim;
   if (!c || Object.keys(c).sort().join(',') !== 'attempt,authorizationFingerprint,authorizationId,base,branch,capsuleFingerprint,digest,project,registry,repo,runId,schema,taskId'
     || c.schema !== 1 || !text(c.repo, 4096) || !isAbsolute(c.repo) || !samePath(c.repo, repo)
@@ -74,7 +75,7 @@ async function readClaim(file: string, repo: string): Promise<QueueProjectClaim 
   try {
     const stat = await retryBusy(() => lstat(file));
     if (!stat.isFile() || stat.size > 32 * 1024) throw invalidClaim();
-    return checkedClaim(await readJson(file), repo);
+    return checkedQueueClaim(await readJson(file), repo);
   } catch (error) {
     if (hasCode(error, 'ENOENT')) return null;
     throw error;
@@ -91,11 +92,25 @@ export async function readQueueProjectClaim(repoInput: string): Promise<QueuePro
   return readClaim(await queueProjectClaimPath(repo), repo);
 }
 
+export async function verifiedQueueClaimFiles(repo: string): Promise<string[]> {
+  const result: string[] = [];
+  if (await readClaim(await queueProjectClaimPath(repo), repo)) result.push('docs/.queue-project-claim.json');
+  const directory = dirname(await queueProjectClaimPath(repo, '0'.repeat(64)));
+  const names = await readdir(directory).catch(error => { if (hasCode(error, 'ENOENT')) return []; throw error; });
+  for (const name of names) {
+    if (!/^[a-f0-9]{64}\.json$/.test(name)) continue;
+    const key = name.slice(0, -5), claim = await readClaim(await queueProjectClaimPath(repo, key), repo);
+    if (!claim || archiveKey(claim) !== key) throw invalidClaim();
+    result.push(`docs/.queue-project-claims/${name}`);
+  }
+  return result;
+}
+
 // 已持项目规划锁时核对当前本库持有者。许可另走 withQueueProjectClaim。
 export async function assertQueueProjectClaimLocked(expected: QueueProjectClaim): Promise<QueueProjectClaim> {
   const proof = structuredClone(expected);
   const repo = await realpath(proof.repo);
-  checkedClaim(proof, repo);
+  checkedQueueClaim(proof, repo);
   await assertQueuePlanningLockHeld(repo);
   const current = await readClaim(await queueProjectClaimPath(repo), repo);
   if (current?.digest !== proof.digest || current.registry !== await planningRegistryFingerprint()) {
@@ -116,7 +131,7 @@ export async function claimQueueProject(input: QueueProjectClaimRequest): Promis
       const body = { schema: 1 as const, repo, project: binding.project, authorizationId: binding.id,
         authorizationFingerprint: binding.fingerprint, branch: binding.branch, base: binding.base,
         taskId, attempt, capsuleFingerprint, registry: await planningRegistryFingerprint(), runId };
-      const claim = checkedClaim({ ...body, digest: claimDigest(body) }, repo);
+      const claim = checkedQueueClaim({ ...body, digest: claimDigest(body) }, repo);
       const file = await queueProjectClaimPath(repo);
       const current = await readClaim(file, repo);
       if (current) {
@@ -125,6 +140,9 @@ export async function claimQueueProject(input: QueueProjectClaimRequest): Promis
       }
 
       await assertQueuePlanningIdleLocked(repo);
+      if (await lstat(await queueDraftOwnerPath(repo)).then(() => true, error => { if (hasCode(error, 'ENOENT')) return false; throw error; })) {
+        throw new Error('项目首轮草稿规划还没有收尾，不能领取执行。');
+      }
       const archived = await queueProjectClaimPath(repo, archiveKey(claim));
       if (await readClaim(archived, repo)) throw new Error('该队列运行的项目领取已经归档。');
       const candidate = await readNextQueuePlanningCandidate(repo, binding.base, binding.allowDraft);
@@ -140,15 +158,27 @@ export async function claimQueueProject(input: QueueProjectClaimRequest): Promis
   });
 }
 
-// 供接续许可使用。登记锁在外，项目锁在内，回调可再次重读持有证据和授权。
+type HeldQueueClaim = { digest: string; read: () => Promise<QueueActivationBinding> };
+const heldQueueClaim = new AsyncLocalStorage<HeldQueueClaim>();
+
+// 供接续许可使用。登记锁在外，项目锁在内，同一调用链内只复用同一份领取。
 export async function withQueueProjectClaim<T>(expected: QueueProjectClaim,
   use: (read: () => Promise<QueueActivationBinding>) => Promise<T>): Promise<T> {
   const proof = structuredClone(expected);
+  const held = heldQueueClaim.getStore();
+  if (held) {
+    checkedQueueClaim(proof, proof.repo);
+    if (held.digest !== proof.digest) throw new Error('当前调用持有另一份队列领取。');
+    await held.read();
+    return use(held.read);
+  }
   const { authorizationId: id, authorizationFingerprint: fingerprint, project } = proof;
   return withQueueActivation({ id, fingerprint, project }, async readActivation => {
     const first = await readActivation();
     return withQueuePlanningLock(first.repo, async repo => {
+      let active = true;
       const read = async () => {
+        if (!active) throw new Error('队列领取锁已释放。');
         const binding = await readActivation();
         if (!samePath(repo, proof.repo) || !samePath(repo, binding.repo) || binding.branch !== proof.branch || binding.base !== proof.base) {
           throw new Error('队列领取的项目或起点绑定已变化。');
@@ -156,8 +186,10 @@ export async function withQueueProjectClaim<T>(expected: QueueProjectClaim,
         await assertQueueProjectClaimLocked(proof);
         return binding;
       };
-      await read();
-      return use(read);
+      try {
+        await read();
+        return await heldQueueClaim.run({ digest: proof.digest, read }, () => use(read));
+      } finally { active = false; }
     });
   });
 }

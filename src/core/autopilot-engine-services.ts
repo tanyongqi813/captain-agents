@@ -12,7 +12,7 @@ import { killGroup } from './runner.ts';
 import { planDispatch, preparePlanningSnapshot } from './plan-dispatch.ts';
 import { loadHandoffFiles, contractMetadata, capsuleFingerprint, parseTaskList } from './task-plan.ts';
 import { git } from './worktree.ts';
-import { dispatch } from './dispatch.ts';
+import { dispatch, dispatchClaimedQueueWriter } from './dispatch.ts';
 import { checkQuota, ensureQuota } from './quota.ts';
 import { readSettings } from './settings.ts';
 import { selection } from './workers.ts';
@@ -99,7 +99,8 @@ async function dispatchClaimedWriter(run: AutopilotRun, intent: StartIntent): Pr
   const file = join(dir, `${safeName(run.taskId)}-${safeName(intent.token)}.md`);
   try {
     await writeAtomic(file, cap.text);
-    const jobs = await dispatch(file, {
+    // 已读到的运行登记里有队列领取才走队列专用入口；旧手动纠偏继续走原来的派发，锁、证据和脏文件检查仍在上面。
+    const jobs = await (run.queue ? dispatchClaimedQueueWriter : dispatch)(file, {
       who: [...run.who], project: run.project, base: run.base, kind: '实现', title: `${run.taskId} 纠偏`,
       summary: '按已经发布的纠偏执行说明继续这一轮。', ro: run.ro, expectedNetwork: run.network,
       dirtyAllow: [capsule.rel], plan: { taskId: run.taskId, spec: run.spec },
@@ -154,7 +155,18 @@ export const startByDispatch: NonNullable<AutopilotDeps['start']> = async intent
           if (blocked) throw new Error(`续接被拦下：${blocked.note}`);
           // 会话号从上一轮的日志里取回来（群和小队也是先 rememberSession 再续接）；取不到就明确报错，不猜。
           const saved = await rememberSession(item.job);
-          if (!saved.session) throw new Error(`没有从 ${saved.id} 的日志里找到会话号，没法续接上一轮。请查看 run.log 后决定。`);
+          if (!saved.session) {
+            const live = await readJob(saved.id);
+            const planning = run.action?.planning;
+            // 队列纠偏只有在这一枪还没叫醒、原任务也没进入续接轮时，才交回“会话不可用且未启动”。
+            // 旧的手动续接仍然直接报错，不从这里造新的启动权。
+            if (run.queue && planning?.stage === 'starting' && run.action?.token === intent.token
+              && !planning.fallback && !planning.sessionRefusal && started.length === 0
+              && !['queued', 'running'].includes(live.state) && live.resume === undefined) {
+              return { jobs: [], refusal: { run: intent.run, token: intent.token, kind: 'session_unavailable', notStarted: true } };
+            }
+            throw new Error(`没有从 ${saved.id} 的日志里找到会话号，没法续接上一轮。请查看 run.log 后决定。`);
+          }
           await resumeMember(saved, item.round, body);
           started.push(saved.id);
           await updateJob(saved.id, current => { current.autopilot = { run: intent.run, token: intent.token }; });

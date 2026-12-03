@@ -46,7 +46,7 @@
 | [TASK-040](tasks/TASK-040.md) | 增量执行胶囊编译与边界继承 | PASSED | P1 | High | TASK-039 | none |
 | [TASK-041](tasks/TASK-041.md) | 桌面显式启用负责人复审流程 | PASSED | P1 | High | TASK-027 | none |
 | [TASK-042](tasks/TASK-042.md) | 负责人决定与待处理胶囊的只读展示 | PASSED | P1 | High | TASK-027, TASK-041 | none |
-| [TASK-043](tasks/TASK-043.md) | 前置解除后的自动规划与激活（多项目、每项目一条线） | DRAFT | P1 | High | TASK-045, TASK-046, TASK-075, TASK-077, TASK-078, TASK-079 | none |
+| [TASK-043](tasks/TASK-043.md) | 前置解除后的自动规划与激活（多项目、每项目一条线） | PASSED_WITH_NOTES | P1 | High | TASK-045, TASK-046, TASK-075, TASK-077, TASK-078, TASK-079, TASK-080, TASK-081, TASK-082 | none |
 | [TASK-044](tasks/TASK-044.md) | 已通过任务的旧无人看守记录归档 | DRAFT | P2 | Medium | TASK-042 | none |
 | [TASK-045](tasks/TASK-045.md) | 修复胶囊自动续跑与执行器回退 | PASSED_WITH_NOTES | P1 | High | TASK-028 | none |
 | [TASK-046](tasks/TASK-046.md) | 拆分子任务模型与自动汇合 | PASSED_WITH_NOTES | P1 | High | TASK-045 | none |
@@ -115,6 +115,7 @@
   - TASK-077 已带备注收口。首轮胶囊只读预检复用现有规则。类型通过，联合定向 107/107、界面 396/396，全量核心有一项旧离线看管计时用例失败。下一项 TASK-078 补桌面确认的项目范围。[077 复审记录](reviews/TASK-077/attempt-01.md)
   - TASK-078 已带备注收口。真实分支与提交用 Git 精确查询，只有同名标签时拒绝保存和读取。定向 28/28，核心 1560 通过、10 跳过，界面 396/396。下一项 TASK-079 接规划事务。[078 复审记录](reviews/TASK-078/attempt-02.md)
   - TASK-079 已带备注收口。首轮事务在有效授权下发布并重读，冷进程只恢复同一申请。定向 135/135，核心 1564 通过、10 跳过，界面 396/396。TASK-043 仍需接领取、启动和接续；未纳入 Git 起点的已验收改动按 [ADR-008](decisions/ADR-008-accepted-patch-carryover.md) 叠给下一项，最多 3 件（主人 2026-12-03 定）。[079 复审记录](reviews/TASK-079/attempt-01.md)
+  - TASK-043 已带备注收口。桌面授权后自动规划、跨登记库领取、崩溃恢复和通过后接续已接通。最后一版 Node 24 的定向 88/88，核心 1594 通过、10 跳过、0 失败，界面 396/396，构建和本机替身窗口 5/5 通过。真实供应商验证进发布清单。[043 复审记录](reviews/TASK-043/attempt-04.md)
 
 - 2026-11-03实际恢复推进：046 current13正常独立子执行/共享预算/安全隔离/独立汇合已接，F-15已修；029 current07正常CLI候选回退与网络快照保持。整体未完成，不标整Task PASSED。剩余范围和统一复审检查点见 implementation/2026-11-03-remaining-delivery.md；下一首要子correct/有界运行恢复，再按真实依赖推进043/026。
 

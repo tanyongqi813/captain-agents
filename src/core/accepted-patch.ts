@@ -158,6 +158,27 @@ export async function freezeAcceptedPatch(input: FreezeAcceptedPatchInput): Prom
   return digest;
 }
 
+export async function compareAcceptedPatchContents(repo: string, base: string, before: string, after: string) {
+  checkPatch(before);
+  checkPatch(after);
+  return withPatchIndex(await projectRoot(repo), base, async index => {
+    await index.load(base);
+    const first = await index.apply(before);
+    await index.load(base);
+    const second = await index.apply(after);
+    return (await index.changes(first, second)).map(([path]) => path);
+  });
+}
+
+export async function canonicalAcceptedPatch(repo: string, base: string, patch: string) {
+  checkPatch(patch);
+  if (!patch) return '';
+  return withPatchIndex(await projectRoot(repo), base, async index => {
+    const before = await index.load(base);
+    return index.diff(before, await index.apply(patch));
+  });
+}
+
 function isChange(value: unknown): value is Change {
   const entry = (item: unknown) => item === null || typeof item === 'string' && ENTRY.test(item);
   return Array.isArray(value) && value.length === 3 && typeof value[0] === 'string' && !!value[0]

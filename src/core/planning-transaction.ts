@@ -240,6 +240,43 @@ export async function queueProjectClaimPath(repo: string, archiveKey?: string): 
   return safePath(repo, `docs/.queue-project-claims/${archiveKey}.json`);
 }
 
+export async function queueDraftOwnerPath(repo: string): Promise<string> {
+  return safePath(repo, 'docs/.queue-draft-owner.json');
+}
+
+// 只返回仍与平台已提交事务原文一致的文件。人工编辑过的文件留给原派发保护判断。
+export async function verifiedQueuePlanningFiles(repo: string): Promise<string[]> {
+  return planningSnapshot(repo, async () => {
+    const latest = await parseJournal(repo);
+    const ownerPath = 'docs/.lock/owner.json', owner = await current(repo, ownerPath);
+    const lockFiles = owner !== null && matchesHeldLock(join(repo, ownerPath), owner) ? [ownerPath] : [];
+    if (!latest) return lockFiles;
+    const artifacts = new Map<string, string>();
+    const receipts = await history(repo);
+    for (const receipt of receipts.values()) {
+      for (const write of receipt.writes) {
+        if (await current(repo, write.rel) === write.after) artifacts.set(write.rel, write.after);
+      }
+    }
+    for (const write of latest.writes) {
+      if (await current(repo, write.rel) === write.after) artifacts.set(write.rel, write.after);
+      else artifacts.delete(write.rel);
+    }
+    const files = [...lockFiles, ...artifacts.keys()];
+    files.push('docs/.planning-transaction.json');
+    for (const id of receipts.keys()) files.push(`docs/.planning-history/${id}.json`);
+    return files;
+  });
+}
+
+export async function queueReviewEvidence(repo: string): Promise<PlanningWrite[]> {
+  return planningSnapshot(repo, async () => {
+    const latest = await parseJournal(repo), journals = [...(await history(repo)).values()];
+    if (latest) journals.push(latest);
+    return journals.flatMap(journal => journal.writes.filter(write => write.rel.startsWith('docs/reviews/') && write.before === null));
+  });
+}
+
 // 正常消费者共用；写操作调用方持有项目docs锁，read仅核对不创造权利。
 // 同owner重接不等于跨run抢占，期限到期永不授予重新启动权。
 export async function projectClaimLease(run: AutopilotRun, action: AutopilotAction,

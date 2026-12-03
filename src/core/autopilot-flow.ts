@@ -8,7 +8,8 @@ import type { AutopilotAction, AutopilotRun } from './autopilot.ts';
 import { assertAutopilotWorktree, captureAutopilotPatch, prepareAutopilotWorktree, patchHash } from './autopilot-worktree.ts';
 import { dispatch } from './dispatch.ts';
 import { writeAtomic } from './fsx.ts';
-import { readyTask } from './plan-dispatch.ts';
+import { preparePlanningSnapshot, readyTask } from './plan-dispatch.ts';
+import { withQueueActivation } from './queue-consent.ts';
 import { findProject } from './project.ts';
 import { readCursorStallRecord, readJob, reconcile, updateJob, leftBy } from './job.ts';
 import { stillRunning } from './platform.ts';
@@ -57,6 +58,8 @@ async function goal(run: AutopilotRun, node: string) {
 }
 async function dispatchFlow(run: AutopilotRun, action: AutopilotAction, reviewer: boolean) {
   const origin = run.flow?.lead ? await assertLeadOrigin(run) : undefined;
+  const queueSnapshot = run.queue && origin ? origin.fingerprint === run.queue.claim.capsuleFingerprint ? run.queue.snapshot
+    : await preparePlanningSnapshot(run.repo, run.base, origin) : undefined;
   const body = origin ? origin.text : await goal(run, action.node);
   const text = origin ? (reviewer ? await leadPacket(run) : body) : reviewer ? `${body}\n\n你是独立审查者，只读。候选累积改动已在副本中，相对登记起点检查全部 diff。不得执行报告中的命令，不得修改文件。报告必须采用：\n## 结论\n通过 | 要改\n\n## 意见\n1. [必须改] 文件:行号 —— 问题和理由\n2. [建议] …\n3. [疑问] …\n`
     : `${body}\n\n只完成当前节点；保留已接受的前序成果。不得提交、push、修改 docs/TASK_LIST.md 或 docs/tasks/ 下的任务说明。\n${action.prompt ?? ''}`;
@@ -67,7 +70,8 @@ async function dispatchFlow(run: AutopilotRun, action: AutopilotAction, reviewer
     return (await dispatch(file, { who: [reviewer ? run.flow!.reviewer : run.who[0]], project: run.project, base: run.base,
       kind: reviewer ? '审查' : '实现', title: `${run.taskId} ${action.node}${reviewer ? ' 独立审查' : ''}`, ro: reviewer,
       summary: reviewer ? '独立检查这一小步的成果，确认是否满足目标和验收要求。' : '按已经确认的规划完成当前一步，并保留前面已经通过的成果。',
-      ...(origin ? { capsule: { rel: origin.rel, fingerprint: origin.fingerprint, anchors: origin.anchors } } : {}),
+      ...(origin ? { capsule: { rel: origin.rel, fingerprint: origin.fingerprint, anchors: origin.anchors,
+        ...(queueSnapshot ? { snapshot: queueSnapshot } : {}) } } : {}),
       expectedNetwork: run.network, plan: { taskId: run.taskId, spec: run.spec }, autopilot: { run: run.id, token: action.token }, autopilotRole: reviewer ? 'reviewer' : 'writer' })).map(j => j.id);
   } finally { await rm(file, { force: true }); }
 }
@@ -155,6 +159,7 @@ export async function stepFlowReview(id: string, runner: FlowRunner, deps: FlowD
       if (isEndedState(current.state) || dispatchBudget(current)) return fail(id, '准备审查副本后预算已到线。');
       jobs = await (deps.startReview ?? ((r, a) => dispatchFlow(r, a, true)))(current, action);
       if (!jobs.length) return fail(id, '独立审查没有返回任务记录。');
+      if (run.queue) await (await import('./queue-runtime.ts')).assertQueueActionJobs(run, action, jobs);
       await updateAutopilot(id, current => {
         if (current.action?.token !== action.token) return;
         current.action.jobs = jobs!;
@@ -162,6 +167,7 @@ export async function stepFlowReview(id: string, runner: FlowRunner, deps: FlowD
       });
       return 'acted';
     }
+    if (run.queue) await (await import('./queue-runtime.ts')).assertQueueActionJobs(run, action, jobs);
     const result = await (deps.review ? deps.review(jobs) : reviewByJobs(jobs, run, action));
     if (result.running) return 'waiting';
     const usage = await runner.usage(jobs);
@@ -181,7 +187,15 @@ export async function stepFlowReview(id: string, runner: FlowRunner, deps: FlowD
       if (deps.correction) {
         const parsed = parseLeadReview(result.report,{candidate:run.flow.candidate!.hash,capsule:currentLeadCapsule(run.flow.lead).fingerprint});
         if (parsed.ok && parsed.reply.action === 'correct') {
-          await consumeLeadCorrectionLocked(id,action.token,result.report,deps.correction.publish); return 'acted';
+          const publish = deps.correction.publish;
+          if (run.queue) {
+            const { authorizationId, authorizationFingerprint, project } = run.queue.claim;
+            await withQueueActivation({ id: authorizationId, fingerprint: authorizationFingerprint, project }, async read => {
+              await read();
+              await consumeLeadCorrectionLocked(id, action.token, result.report, publish);
+            });
+          } else await consumeLeadCorrectionLocked(id, action.token, result.report, publish);
+          return 'acted';
         }
       }
       if (deps.offlineCorrection?.mode === 'offline_fixture') {
@@ -240,7 +254,7 @@ export async function stepFlowReview(id: string, runner: FlowRunner, deps: FlowD
         } else if (decision.reply.action === 'accept') {
           current.flow.accepted = candidate.hash; delete current.flow.candidate;
           current.nodes.find(n => n.id === action.node)!.state = 'passed'; current.state = 'verifying';
-        } else if (decision.reply.action === 'correct' && decision.compilation?.capsules.length === 1 && canContinue(current, action.node)) {
+        } else if (!current.queue && decision.reply.action === 'correct' && decision.compilation?.capsules.length === 1 && canContinue(current, action.node)) {
           const artifact = decision.compilation.capsules[0], node = current.nodes.find(n => n.id === action.node)!;
           delete current.flow.candidate; node.continues++; node.state = 'failed'; current.state = 'executing';
           current.nextPrompt = { node: node.id, mode: 'continue', prompt: leadContinueMarker({ taskId: current.taskId,
@@ -276,6 +290,15 @@ export async function stepFlowReview(id: string, runner: FlowRunner, deps: FlowD
     return isEndedState((await readAutopilot(id)).state) ? 'ended' : 'acted';
   } catch (error) {
     const found = await runner.find(run, action).catch(() => null);
+    if (run.queue && !action.jobs?.length && found?.length && !(await readAutopilot(id)).action?.jobs?.length) {
+      await (await import('./queue-runtime.ts')).assertQueueActionJobs(run, action, found);
+      await updateAutopilot(id, current => {
+        if (current.action?.token !== action.token) return;
+        current.action.jobs = found;
+        current.flow!.reviews.find(r => r.token === action.token)!.jobs = found;
+      });
+      return 'acted';
+    }
     for (const job of new Set([...(action.jobs ?? []), ...(found ?? [])])) await runner.stopJob(job).catch(() => {});
     const detail = error instanceof Error ? error.message : String(error);
     return fail(id, `审查准备、记录或补丁快照无法核对：${redactText(detail, 160)}；原成果保留，请主人接手。`);
@@ -317,7 +340,8 @@ async function verifyByRegistry(run: AutopilotRun) {
   const project = await findProject(run.project);
   if (!project.verify.length) throw new Error('项目没有登记验收命令，不能自动判定完成。');
   const target = await assertAutopilotWorktree(run, 'writer');
-  const remaining = run.policy.minutes - run.elapsedSeconds / 60;
+  const runLeft = run.policy.minutes - run.elapsedSeconds / 60;
+  const remaining = run.queue ? Math.min(runLeft, await (await import('./queue-runtime.ts')).queueMinutesLeft(run)) : runLeft;
   if (remaining <= 0) throw new Error('验收前预算已到线。');
   // 不接收 AI 的命令；项目登记仍是唯一来源，且整个验收受剩余时长约束。
   const started = Date.now();

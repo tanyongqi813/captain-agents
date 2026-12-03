@@ -1,10 +1,10 @@
 # TASK-043 — 前置解除后的自动规划与激活
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `High`
-- dependencies: `TASK-045[PASSED|PASSED_WITH_NOTES], TASK-046[PASSED|PASSED_WITH_NOTES], TASK-075[PASSED|PASSED_WITH_NOTES], TASK-077[PASSED|PASSED_WITH_NOTES], TASK-078[PASSED|PASSED_WITH_NOTES], TASK-079[PASSED|PASSED_WITH_NOTES]`
+- dependencies: `TASK-045[PASSED|PASSED_WITH_NOTES], TASK-046[PASSED|PASSED_WITH_NOTES], TASK-075[PASSED|PASSED_WITH_NOTES], TASK-077[PASSED|PASSED_WITH_NOTES], TASK-078[PASSED|PASSED_WITH_NOTES], TASK-079[PASSED|PASSED_WITH_NOTES], TASK-080[PASSED|PASSED_WITH_NOTES], TASK-081[PASSED|PASSED_WITH_NOTES], TASK-082[PASSED|PASSED_WITH_NOTES]`
 - current_attempt: `none`
 
 ## 范围调整（2026-12-01，主人定）
@@ -19,6 +19,8 @@ TASK-026（并行队列）冻结回草稿，TASK-018/055/056（本地预算）�
 ## 开发切分
 
 TASK-075 提供单项目的只读候选与草稿准备提示。TASK-077 核对首轮胶囊与待发布规划。TASK-078 保存与核对桌面确认的项目授权。TASK-079 接入获准的首轮规划事务发布。TASK-043 接项目领取、运行恢复和复审后的接续。正式准入以现有胶囊校验和 `dispatchable` 名单为准。
+
+TASK-080 提供补丁内容快照和新起点核对，TASK-081 提供跨登记库项目领取，TASK-082 提供只读负责人草稿回包与胶囊的起点绑定。当前轮次负责把这些入口接入现有推进器。
 
 ## 业务结果
 主人完成一次项目级无人值守授权后，负责人为前置全部通过的下一份 DRAFT 拟定首轮 Capsule。通过现有校验后走规划事务发布，重读确认在 `dispatchable` 名单中才领取。前一任务验收通过后可自动提升下一项，主人只需给一次有效授权。
@@ -56,4 +58,4 @@ TASK-075 提供单项目的只读候选与草稿准备提示。TASK-077 核对�
 
 ## 微批边界
 - expected_primary_files: `4`
-- exception_reason: `队列选择、负责人规划、事务领取与一次性授权构成同一自动激活数据流。`
+- exception_reason: `正常入口需要同一次修改接通队列、自治运行登记与推进器、规划事务和桌面与命令行入口。改动集中在既有调用边界，三个底座已单独复审。`

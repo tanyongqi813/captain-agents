@@ -1,4 +1,4 @@
-// 同意范围记录不是启动许可；真实队列与正式依赖闸门尚未开放。
+// 队列执行前按项目重读桌面确认的授权。
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -15,7 +15,7 @@ export type QueueConsentScope = { projects: string[]; concurrency: number; attem
   writers: string[]; reviewers: string[]; expires: string; stopOnError: true };
 export type QueueActivation = { allowDraft: boolean; network: boolean; projects: { project: string; branch: string; base: string }[] };
 export type QueueConsent = { id: string; request: string; at: string; scope: QueueConsentScope;
-  repos: { project: string; repo: string }[]; activation?: QueueActivation; fingerprint: string; revokedAt?: string };
+  repos: { project: string; repo: string }[]; activation?: QueueActivation; fingerprint: string; pausedAt?: string; revokedAt?: string };
 export type QueueActivationBinding = { id: string; fingerprint: string; project: string; repo: string; branch: string; base: string;
   allowDraft: boolean; network: boolean; scope: QueueConsentScope };
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -76,13 +76,14 @@ function checked(raw: unknown): QueueConsent[] {
   const ids = new Set(), requests = new Set();
   for (const item of raw.records) {
     const r = item as QueueConsent;
-    if (!object(r) || Object.keys(r).some(k => !['id', 'request', 'at', 'scope', 'repos', 'activation', 'fingerprint', 'revokedAt'].includes(k))
+    if (!object(r) || Object.keys(r).some(k => !['id', 'request', 'at', 'scope', 'repos', 'activation', 'fingerprint', 'pausedAt', 'revokedAt'].includes(k))
       || !UUID.test(r.id) || !UUID.test(r.request) || ids.has(r.id) || requests.has(r.request) || !time(r.at)
       || !Array.isArray(r.repos) || r.repos.length !== r.scope?.projects?.length) throw new Error('队列同意记录无效。');
     const s = scope(r.scope);
     const act = r.activation !== undefined ? parseActivation(r.activation, s.projects) : undefined;
     if (Date.parse(s.expires) <= Date.parse(r.at) || r.repos.some((p, i) => !keys(p, ['project', 'repo']) || p.project !== s.projects[i] || typeof p.repo !== 'string' || !p.repo)
-      || r.fingerprint !== consentFingerprint(s, r.repos, act) || r.revokedAt !== undefined && (!time(r.revokedAt) || Date.parse(r.revokedAt) < Date.parse(r.at))) throw new Error('队列同意来源校验失败。');
+      || r.fingerprint !== consentFingerprint(s, r.repos, act)
+      || [r.revokedAt, r.pausedAt].some(at => at !== undefined && (!time(at) || Date.parse(at) < Date.parse(r.at)))) throw new Error('队列同意来源校验失败。');
     ids.add(r.id); requests.add(r.request);
   }
   return raw.records as QueueConsent[];
@@ -138,11 +139,19 @@ export async function recordQueueConsent(value: unknown) {
   });
 }
 export async function revokeQueueConsent(id: unknown) {
+  return endQueueConsent(id, 'revokedAt');
+}
+
+export async function pauseQueueConsent(id: unknown) {
+  return endQueueConsent(id, 'pausedAt');
+}
+
+async function endQueueConsent(id: unknown, field: 'revokedAt' | 'pausedAt') {
   if (typeof id !== 'string' || !UUID.test(id)) throw new Error('队列同意编号无效。');
   return withLock(paths().home, async () => {
     const records = await load(), r = records.find(r => r.id === id);
     if (!r) throw new Error('队列同意记录不存在。');
-    if (!r.revokedAt) { r.revokedAt = new Date(Math.max(Date.now(), Date.parse(r.at))).toISOString(); await save(records); }
+    if (!r[field]) { r[field] = new Date(Math.max(Date.now(), Date.parse(r.at))).toISOString(); await save(records); }
     return view([r]);
   });
 }
@@ -158,7 +167,7 @@ export async function assertOfflineQueueConsent(input: { mode: 'offline_fixture'
   const { samePath } = await import('./platform.ts');
   return withLock(paths().home, async () => {
     const record = (await load()).find(r => r.id === q.ref.id);
-    if (!record || record.fingerprint !== q.ref.fingerprint || record.revokedAt
+    if (!record || record.fingerprint !== q.ref.fingerprint || record.revokedAt || record.pausedAt
       || Date.parse(q.now) < Date.parse(record.at) || Date.parse(q.now) >= Date.parse(record.scope.expires)
       || hash(record.scope) !== hash(grant)) throw new Error('离线同意范围、期限、撤销或来源已变化。');
     const binding = record.repos.find(p => p.project === q.project);
@@ -185,6 +194,7 @@ export async function withQueueActivation<T>(input: unknown, use: (read: () => P
     if (!record || record.fingerprint !== fingerprint) throw new Error('激活同意来源已变化。');
     if (!record.activation) throw new Error('旧队列同意不能作为项目激活。');
     if (record.revokedAt) throw new Error('激活同意已撤销。');
+    if (record.pausedAt) throw new Error('激活同意已暂停。');
     const now = Date.now();
     if (now < Date.parse(record.at) || now >= Date.parse(record.scope.expires)) throw new Error('激活同意已到期。');
     const row = record.activation.projects.find(p => p.project === project);

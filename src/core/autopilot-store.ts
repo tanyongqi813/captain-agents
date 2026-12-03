@@ -1,6 +1,7 @@
-import { mkdir, readdir } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readdir, rename } from 'node:fs/promises';
+import { join } from 'node:path';
 import { safeName } from './paths.ts';
-import { hasCode, readJson, withLock, writeJson } from './fsx.ts';
+import { hasCode, readJson, removeTree, withLock, writeJson } from './fsx.ts';
 import { stamp } from './ids.ts';
 import { checkChoice } from './policy.ts';
 import type { Job } from './job.ts';
@@ -9,6 +10,11 @@ import { WHO_SHAPE, isActiveState } from './autopilot-types.ts';
 import type { AutopilotRun, AutopilotStartOptions } from './autopilot-types.ts';
 import { policyOf } from './autopilot-budget.ts';
 import { checkListed, listedProviders } from './listed.ts';
+import { withQueueProjectClaim } from './queue-claim.ts';
+import type { QueueProjectClaim } from './queue-claim.ts';
+import { preparePlanningSnapshot } from './plan-dispatch.ts';
+import { patchHash, saveAutopilotPatch } from './autopilot-worktree.ts';
+import { capsuleFingerprint, loadHandoffFiles } from './task-plan.ts';
 
 type StoreDependencies = {
   parseRun: (value: unknown, id: string) => AutopilotRun;
@@ -97,7 +103,35 @@ export function makeAutopilotStore({
     }
   };
 
-  async function createAutopilot(options: AutopilotStartOptions, now = new Date()): Promise<AutopilotRun> {
+  async function createAutopilot(options: AutopilotStartOptions, now = new Date(), claim?: QueueProjectClaim): Promise<AutopilotRun> {
+    if (!claim) return create(options, now);
+    return withQueueProjectClaim(claim, async read => {
+      const binding = await read();
+      if (options.project !== binding.project || options.taskId !== claim.taskId || options.expectedNetwork !== binding.network
+        || options.offlineQueue || options.ro || options.leadReview !== true
+        || !options.reviewer || !binding.scope.reviewers.includes(options.reviewer)
+        || options.who.length !== 1 || ![...options.who, ...(options.fallbackWriters ?? [])].every(who => binding.scope.writers.includes(who))) {
+        throw new Error('启动范围与队列领取或桌面授权不符。');
+      }
+      const { queueStartPatch, assertQueueCapacity } = await import('./queue-runtime.ts');
+      const exists = await lstat(runFile(claim.runId)).then(() => true, error => { if (hasCode(error, 'ENOENT')) return false; throw error; });
+      if (exists) {
+        const existing = await readAutopilot(claim.runId);
+        if (existing.queue?.claim.digest !== claim.digest) throw new Error('队列运行编号已经被其他登记占用。');
+        return existing;
+      }
+      await assertQueueCapacity(binding);
+      const { capsule } = await readyTask(binding.project, claim.taskId);
+      if (capsule.fingerprint !== claim.capsuleFingerprint || capsule.attempt !== claim.attempt) throw new Error('已领取的胶囊原文发生变化。');
+      const patch = await queueStartPatch(binding.repo, binding.base, capsule.taskId, capsule.text);
+      const snapshot = await preparePlanningSnapshot(binding.repo, binding.base, capsule);
+      return create(options, now, { claim, patch, snapshot }, read);
+    });
+  }
+
+  async function create(options: AutopilotStartOptions, now: Date,
+    queue?: { claim: QueueProjectClaim; patch: string; snapshot: NonNullable<AutopilotRun['queue']>['snapshot'] },
+    recheck?: () => Promise<unknown>): Promise<AutopilotRun> {
     if (!options || typeof options !== 'object') throw new Error('无人看守的启动参数格式不对。');
     options = structuredClone(options);
     if (options.offlineQueue && (!options.leadReview || options.expectedNetwork !== false || options.ro)) throw new Error('离线队列只允许关闭网络的负责人登记。');
@@ -158,25 +192,33 @@ export function makeAutopilotStore({
     if (reviewer && !options.leadReview) checkChoice(settings.workers, selection(reviewer));
     // 权威校验：重新读项目的任务规划，只有 TASK-006 判定为可执行的任务才能启动。
     const { task, capsule } = await readyTask(project.name, options.taskId);
+    const spec = task.spec ?? `docs/tasks/${task.id}.md`;
+    const queueSpec = queue && (await loadHandoffFiles(project.repo)).specs.find(file => file.rel === spec);
+    if (queue && !queueSpec) throw new Error('队列启动缺少当前任务说明。');
     if (options.offlineQueue && options.offlineQueue.source !== capsule.fingerprint) throw new Error('离线预留来源已变化。');
-    const base = await projectBase(project.repo);
+    const base = queue?.claim.base ?? await projectBase(project.repo);
     if (!/^[0-9a-f]{7,64}$/.test(base)) throw new Error('这个项目的起点提交读不出来（仓库可能还没有提交），请先在仓库里提交一次。');
     // 新协议在登记及创建自治副本之前复用规划派发的同一道起点闸门。
-    if (options.leadReview) await assertCapsuleInStart(project.repo, base, capsule);
+    if (options.leadReview) await assertCapsuleInStart(project.repo, base, { ...capsule, snapshot: queue?.snapshot });
     const createdAt = now.toISOString();
 
     // 一把全局锁把四件事串成一个动作：扫描已有登记 → 判同一任务有没有活跃执行 → 分配编号 → 建目录写初始登记。
     // 只靠"目录编号不重复"挡不住同一任务建两台：两个并发启动会都跳过查重。
     return withLock(registryLockDir(), async () => {
       const { runs } = await listAutopilots();
-      const duplicate = runs.find(run => isActiveState(run.state) && run.project === project.name && run.taskId === task.id);
+      const duplicate = runs.find(run => isActiveState(run.state) && run.project === project.name && (queue || run.queue || run.taskId === task.id));
       if (duplicate) throw new Error(`这个任务已经有一台无人看守在推进（${duplicate.id}），请先 stop 或等它结束。`);
-      const id = await reserveAutopilot(now);
+      await recheck?.();
+      const id = queue?.claim.runId ?? await reserveAutopilot(now);
+      if (queue && runs.some(run => run.id === id)) throw new Error('队列运行编号已经被占用。');
+      const start = queue ? patchHash(queue.patch) : undefined;
       const run: AutopilotRun = {
         id, version: 1,
         ...(options.offlineQueue ? { offlineQueue: options.offlineQueue } : {}),
+        ...(queue && queueSpec ? { queue: { claim: queue.claim, snapshot: queue.snapshot, start: start!,
+          specFingerprint: capsuleFingerprint(queueSpec.text) } } : {}),
         project: project.name, repo: project.repo, base,
-        taskId: task.id, spec: task.spec ?? `docs/tasks/${task.id}.md`,
+        taskId: task.id, spec,
         ...(writerOrder ? { writerQueue:{configured:true as const,order:writerOrder,index:0,outcomes:[]} } : {}),
         who: [...options.who], network: settings.networkAllowed, ro: options.ro === true,
         policy: { ...policy }, state: 'planning',
@@ -187,10 +229,22 @@ export function makeAutopilotStore({
         attempts: [],
         ...(reviewer ? { flow: { version: options.leadReview ? 2 as const : 1 as const, reviewer,
           ...(options.leadReview ? { lead: makeLeadRuntime(capsule, reviewer) } : {}),
-          accepted: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', reviews: [] } } : {}),
+          accepted: start ?? 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', reviews: [] } } : {}),
       };
       assertRun(JSON.parse(JSON.stringify(run)), id, `无人看守 ${id} 这次要写进去的登记不对`);
-      await writeJson(runFile(id), run);
+      if (!queue) await writeJson(runFile(id), run);
+      else {
+        const staged = await mkdtemp(join(autopilotsDir(), '.queue-run-'));
+        try {
+          await saveAutopilotPatch({ id }, queue.patch, staged);
+          await writeJson(join(staged, 'run.json'), run);
+          await recheck?.();
+          if (await lstat(autopilotDir(id)).then(() => true, error => { if (hasCode(error, 'ENOENT')) return false; throw error; })) {
+            throw new Error('队列运行编号已有目录，保留原有登记。');
+          }
+          await rename(staged, autopilotDir(id));
+        } finally { await removeTree(staged); }
+      }
       return run;
     });
   }

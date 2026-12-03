@@ -1,6 +1,6 @@
 import { withLock } from './fsx.ts';
 import { projectClaimLease, recoverEndedProjectClaim } from './planning-transaction.ts';
-import { readJob } from './job.ts';
+import { readJob, reconcile } from './job.ts';
 import { readSettings } from './settings.ts';
 import { checkChoice } from './policy.ts';
 import { selection } from './workers.ts';
@@ -14,6 +14,8 @@ import { usageOfJobs } from './autopilot-engine-evidence.ts';
 import { ACTION_LOCK_WAIT_MS, exhaust, stopIneligibleLead, takeAction, startAction, recoverContinue, recordUsage, settle } from './autopilot-engine-actions.ts';
 import { startWriterHandoff, startPlanningAction } from './autopilot-engine-planning.ts';
 import { diagnose, recoverDiagnosis } from './autopilot-engine-diagnose.ts';
+import { assertQueueActionJobs, queueJobStillRunning, withQueueRun } from './queue-runtime.ts';
+import { withQueueProjectClaim } from './queue-claim.ts';
 
 // 走一步。返回值：ended 已经停下、waiting 在等外部工作、acted 刚做完一步、idle 没活可干。
 //
@@ -22,6 +24,7 @@ import { diagnose, recoverDiagnosis } from './autopilot-engine-diagnose.ts';
 export async function stepAutopilot(id: string, deps: AutopilotDeps = {}): Promise<'ended' | 'waiting' | 'acted' | 'idle'> {
   const first = await readAutopilot(id);
   if (isEndedState(first.state)) {
+    if (first.queue && first.state === 'completed') await (await import('./queue-acceptance.ts')).closeQueueAcceptance(first);
     if (first.flow?.lead) {
       await recoverEndedProjectClaim(first);
       const { finalizeSplitParent, prepareSplitJoinReview } = await import('./split-join.ts');
@@ -46,6 +49,10 @@ export async function stepAutopilot(id: string, deps: AutopilotDeps = {}): Promi
       catch { unavailableLead = authority; }
     }
     if (run.offlineQueue) return stepOfflineQueue(run, deps, unavailableLead); // 离线预留用自己的结算入口
+    if (run.queue) {
+      try { await withQueueRun(run, async () => {}); }
+      catch (error) { return stopIneligibleLead(run, run.flow!.reviewer, deps, (error as Error).message); }
+    }
     if (unavailableLead) return stopIneligibleLead(run, unavailableLead, deps);
     if (run.action?.planning) await projectClaimLease(run, run.action, 'read');
     if (run.flow && run.state === 'recovering' && !run.action) {
@@ -64,6 +71,8 @@ export async function stepAutopilot(id: string, deps: AutopilotDeps = {}): Promi
       // 待确认的动作分两种：写手在干，或故障诊断 AI 在工作。两者的认领方式一样，收尾方式不同。
       return run.action.phase === 'diagnose' ? recoverDiagnosis(id, deps) : recover(id, deps);
     }
+    if (run.queue?.retry?.source === run.attempts.at(-1)?.token && run.queue?.retry
+      && (deps.now?.() ?? Date.now()) < Date.parse(run.queue.retry.until)) return 'waiting';
     if (run.state === 'diagnosing') {
       if (run.flow?.lead) {
         await updateAutopilot(id, current => { advance(current, { kind: 'owner', code: 'owner_requested', note: '新负责人协议缺少可复核候选，没有改用旧故障诊断，请主人接手。' }); });
@@ -183,13 +192,22 @@ async function recover(id: string, deps: AutopilotDeps): Promise<'ended' | 'wait
   if (isEndedState(run.state)) return 'ended';                  // 收了：过期的动作再也不许派活
   if (action.planning) return startPlanningAction(run, action, deps);
   if (action.handoff) return startWriterHandoff(run, action, deps);
+  if (run.queue && action.mode === 'continue') {
+    return withQueueProjectClaim(run.queue.claim, () => recoverContinue(id, action, deps));
+  }
   if (action.mode === 'continue') return recoverContinue(id, action, deps);
   let jobs = action.jobs?.length ? action.jobs : undefined;
   if (!jobs) {
     const found = await runner.find(run, action);
     if (!found) return startAction(id, action, deps);
+    if (run.queue) await assertQueueActionJobs(run, action, found);
     await updateAutopilot(id, current => { if (current.action?.token === action.token) current.action.jobs = found; });
     jobs = found;
+  }
+  if (run.queue) await assertQueueActionJobs(run, action, jobs);
+  if (run.queue) {
+    const job = await reconcile(await readJob(jobs[0]));
+    if (job.state === 'failed' && queueJobStillRunning(job)) return 'waiting';
   }
   const state = await runner.inspect(jobs);
   if (state === 'running') return 'waiting';

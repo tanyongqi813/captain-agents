@@ -26,6 +26,7 @@ import { noticeTitle, notificationTracker } from './notifications.ts';
 import type { Notice } from './notifications.ts';
 import { feishuCredentialStore, feishuNotificationScheduler } from './feishu-notifications.ts';
 import { autopilotActions, queueConsentActions } from './autopilot-bridge.ts';
+import { readQueueStatus, scanQueue } from '../../src/core/queue-runtime.ts';
 import { feishuActions } from './feishu-bridge.ts';
 import { createTray } from './tray.ts';
 import { readIcon } from './icons.ts';
@@ -109,6 +110,8 @@ let catalogLoop: ReturnType<typeof catalogRefreshController> | undefined;
 let modelRecovery: ReturnType<typeof modelErrorRecoveryController> | undefined;
 let catalogTimer: ReturnType<typeof setInterval> | undefined;
 let quotaTimer: ReturnType<typeof setInterval> | undefined;
+let queueTimer: ReturnType<typeof setInterval> | undefined;
+let queueWork: Promise<void> | undefined;
 const QUOTA_EVERY_MS = 15 * 60_000;
 let slimmer: ReturnType<typeof slimScheduler> | undefined;
 let updater: Updater | undefined;
@@ -228,6 +231,7 @@ else {
     modelRecovery?.stop();
     if (catalogTimer) clearInterval(catalogTimer);
     if (quotaTimer) clearInterval(quotaTimer);
+    if (queueTimer) clearInterval(queueTimer);
     ownerNotifier?.stop();
     slimmer?.stop();
     updater?.stop();
@@ -238,7 +242,7 @@ else {
         const bounds = window.getNormalBounds();
         saving = saving.then(() => saveBounds(app.getPath('userData'), bounds)).catch(console.error);
       }
-      void Promise.all([saving, notificationWork, ownerNotifier?.settled()]).finally(() => app.quit());
+      void Promise.all([saving, notificationWork, ownerNotifier?.settled(), queueWork]).finally(() => app.quit());
     }
   });
   void app.whenReady().then(async () => {
@@ -251,8 +255,14 @@ else {
     ipcMain.handle(channels.feishuConnect, (event, ...args: unknown[]) => { guard(event); return feishu.connect(args); });
     ipcMain.handle(channels.feishuTest, (event, ...args: unknown[]) => { guard(event); return feishu.test(args); });
     ipcMain.handle(channels.feishuDisconnect, (event, ...args: unknown[]) => { guard(event); return feishu.disconnect(args); });
-    const queueConsents = queueConsentActions(async () => publish(await readDesktopView()));
-    ipcMain.handle(channels.queueConsentRead, (event, ...args: unknown[]) => { guard(event); return queueConsents.read(args); });
+    const pollQueue = () => {
+      if (exiting || e2eHidden || queueWork) return;
+      queueWork = scanQueue().then(() => {}).catch(console.error).finally(() => { queueWork = undefined; });
+    };
+    const queueConsents = queueConsentActions(async () => { pollQueue(); publish(await readDesktopView()); });
+    ipcMain.handle(channels.queueConsentRead, async (event, ...args: unknown[]) => {
+      guard(event); return { ...await queueConsents.read(args), projects: await readQueueStatus() };
+    });
     ipcMain.handle(channels.queueConsentRecord, (event, ...args: unknown[]) => { guard(event); return queueConsents.record(args); });
     ipcMain.handle(channels.queueConsentRevoke, (event, ...args: unknown[]) => { guard(event); return queueConsents.revoke(args); });
     const autopilots = autopilotActions(async () => publish(await readDesktopView()));
@@ -478,6 +488,8 @@ else {
       onError: console.error,
     });
     updater.start();
+    pollQueue();
+    if (!e2eHidden) queueTimer = setInterval(pollQueue, 5_000);
     if (!e2eHidden) {
       modelSchedule = modelsScheduler({ readCache: readModelsCache }, models, console.error);
       modelSchedule.start();

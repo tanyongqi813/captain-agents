@@ -40,6 +40,8 @@ import { slimOld } from '../core/slim.ts';
 import { chatNew, chatList, chatLog, chatSay, chatControl, chatWait } from './chat.ts';
 import { teamStart, teamStatus, teamLog, teamSay, teamRound, teamStop } from './team.ts';
 import { autopilotStart, autopilotStatus, autopilotList, autopilotResume, autopilotStop } from './autopilot.ts';
+import { pauseQueueConsent, readQueueConsents, revokeQueueConsent } from '../core/queue-consent.ts';
+import { readQueueStatus } from '../core/queue-runtime.ts';
 
 const help = () => `派活工作台：登记、派发和收集本机助手的任务。
   xagents intro   # 打印给其他 AI 的对接提示词（贴进它的对话，它就知道先读手册）
@@ -95,6 +97,9 @@ const help = () => `派活工作台：登记、派发和收集本机助手的任
   xagents autopilot list
   xagents autopilot resume <编号>   # 推进器掉了（等恢复）就接着起来：原任务、选手、预算和动作令牌都不改
   xagents autopilot stop <编号>
+  xagents queue status
+  xagents queue pause <授权编号>
+  xagents queue revoke <授权编号>
   xagents status [任务号|批号|队号] [--all]
     有计时记录的任务会显示跑命令用时和步数；工具重叠只计一次，休眠不计入
   xagents wait|collect|stop <任务号|批号>
@@ -451,6 +456,20 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
       }
       if (rest[0] === 'stop') { arity(rest, 2); await teamStop(rest[1]); return 0; }
       throw new Error('team 命令只支持 start、status、log、say、round 和 stop，请运行 xagents --help。');
+    }
+    if (cmd === 'queue') {
+      if (rest[0] === 'status') {
+        arity(rest, 1);
+        console.log(JSON.stringify({ records: (await readQueueConsents()).records, projects: await readQueueStatus() }, null, 2));
+        return 0;
+      }
+      if (rest[0] === 'pause' || rest[0] === 'revoke') {
+        arity(rest, 2);
+        await (rest[0] === 'pause' ? pauseQueueConsent : revokeQueueConsent)(rest[1]);
+        console.log(rest[0] === 'pause' ? '队列授权已暂停。' : '队列授权已撤销。');
+        return 0;
+      }
+      throw new Error('queue 命令只支持 status、pause 和 revoke，新增授权请用桌面应用。');
     }
     if (cmd === 'autopilot') {
       if (rest.length === 1 && rest[0] === '--help') { console.log(help()); return 0; }

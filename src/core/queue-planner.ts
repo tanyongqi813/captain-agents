@@ -1,7 +1,20 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, readdir, readFile, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { redactText } from './autopilot-diagnosis.ts';
 import { selectQueuePlanningCandidate } from './queue-planning.ts';
 import { capsuleFingerprint, loadHandoffFiles } from './task-plan.ts';
+import { hasCode, readJson, writeAtomic, writeJson } from './fsx.ts';
+import { jobDir, paths } from './paths.ts';
+import { samePath } from './platform.ts';
+import { active, listJobs, readJob, reconcile } from './job.ts';
+import type { Job } from './job.ts';
+import { readQueueProjectClaim } from './queue-claim.ts';
+import { withQueueActivation } from './queue-consent.ts';
+import type { QueueActivationBinding } from './queue-consent.ts';
+import { assertQueuePlanningIdleLocked, planningRegistryFingerprint, queueDraftOwnerPath, withQueuePlanningLock } from './planning-transaction.ts';
+import { trustedLead } from './lead-runtime.ts';
+import { selection } from './workers.ts';
 
 // 只读草稿的规划题目和有界回包。不调用模型，不写规划，不预检胶囊章节。
 // 任务说明是不可信原文，放进 JSON 证据里；平台绑定字段只能由 bindQueueCapsule 写入。
@@ -172,20 +185,22 @@ function patchesOf(raw: string): string[] | null {
 }
 
 // 平台把起点和已验收补丁摘要按给定顺序写进英文头。不检查这些摘要在仓库里是否存在。
-export function bindQueueCapsule(text: string, base: string, acceptedPatches: readonly string[]): string {
+export function bindQueueCapsule(text: string, base: string, acceptedPatches: readonly string[], preserveText = false): string {
   if (typeof text !== 'string') throw new Error('胶囊原文必须是文字。');
   if (typeof base !== 'string' || !BASE.test(base)) throw new Error('队列绑定的 Git 起点必须是 40 位小写提交号。');
   if (!Array.isArray(acceptedPatches) || acceptedPatches.some(item => typeof item !== 'string')
     || patchesOf(acceptedPatches.length ? acceptedPatches.join(',') : 'none') === null) {
     throw new Error('已验收补丁摘要最多 3 个、不能重复，并且必须是 64 位小写摘要。');
   }
-  const normalized = text.replace(/\r\n?/g, '\n');
+  const normalized = preserveText ? text : text.replace(/\r\n?/g, '\n');
   if (BINDING_FIELD.test(normalized)) throw new Error('胶囊里不能自带队列绑定，这些字段只能由平台写入。');
   const start = /^##[ \t]+/m.exec(normalized)?.index;
   if (start === undefined) throw new Error('胶囊缺少规范章节，不能写入队列绑定。');
-  const header = normalized.slice(0, start).replace(/\s*$/, '');
+  const prefix = normalized.slice(0, start), header = prefix.replace(/\s*$/, '');
   const patches = acceptedPatches.length ? acceptedPatches.join(',') : 'none';
-  return `${header}\n- queue_git_base: \`${base}\`\n- accepted_patches: \`${patches}\`\n\n${normalized.slice(start)}`;
+  const nl = preserveText && prefix.includes('\r\n') ? '\r\n' : '\n';
+  const fields = [`- queue_git_base: \`${base}\``, `- accepted_patches: \`${patches}\``, '', ''].join(nl);
+  return (preserveText ? prefix : `${header}\n`) + fields + normalized.slice(start);
 }
 
 // 普通胶囊没有这两个头字段时返回 null。字段重复、写反、写进正文或摘要不像样时拒绝，不当成没有绑定。
@@ -205,4 +220,228 @@ export function readQueueCapsuleBinding(text: string): QueueCapsuleBinding | nul
   const acceptedPatches = rawPatches === null ? null : patchesOf(rawPatches);
   if (base === null || !BASE.test(base) || acceptedPatches === null) throw new Error('队列绑定的起点或补丁摘要无效。');
   return { base, acceptedPatches };
+}
+
+export type QueueDraftIntent = { id: string; fingerprint: string; project: string; request: string; token: string };
+export type QueueDraftJob = Job & { queueDraft?: QueueDraftIntent };
+type DraftRecord = {
+  intent: QueueDraftIntent;
+  packet: QueuePlanningPacket;
+  repo: string;
+  base: string;
+  network: boolean;
+  reviewer: string;
+  reserved: string;
+  job?: string;
+  proposal?: string;
+  problem?: string;
+  ended?: string;
+};
+type DraftOwner = { registry: string; intent: QueueDraftIntent };
+const draftDir = () => join(paths().home, 'queue-planning');
+const draftKey = (intent: QueueDraftIntent) => `${intent.id}-${intent.request}`;
+const draftFile = (intent: QueueDraftIntent) => join(draftDir(), `${draftKey(intent)}.json`);
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const authOf = ({ id, fingerprint, project }: QueueDraftIntent) => ({ id, fingerprint, project });
+
+async function readDraftOwner(repo: string): Promise<DraftOwner | null> {
+  return readJson<DraftOwner>(await queueDraftOwnerPath(repo)).catch(error => {
+    if (hasCode(error, 'ENOENT')) return null;
+    throw error;
+  });
+}
+
+function sameIntent(a: QueueDraftIntent | undefined, b: QueueDraftIntent) {
+  return a?.id === b.id && a.fingerprint === b.fingerprint && a.project === b.project
+    && a.request === b.request && a.token === b.token;
+}
+
+async function readDraft(intent: QueueDraftIntent) {
+  if (!UUID.test(intent.id) || !UUID.test(intent.token) || !DIGEST.test(intent.request)) throw new Error('草稿规划请求证据无效。');
+  const record = await readJson<DraftRecord>(draftFile(intent));
+  if (!sameIntent(record.intent, intent) || record.packet.requestId !== intent.request || !trustedLead(record.reviewer)
+    || !Number.isFinite(Date.parse(record.reserved)) || record.ended !== undefined && !Number.isFinite(Date.parse(record.ended))) {
+    throw new Error('草稿规划登记无法核对。');
+  }
+  return record;
+}
+
+export async function queueDraftUsage(binding: QueueActivationBinding, jobs: Job[]) {
+  const names = await readdir(draftDir()).catch(error => { if (hasCode(error, 'ENOENT')) return []; throw error; });
+  let seconds = 0, calls = 0, activeJobs: string[] = [];
+  for (const name of names.filter(name => name.startsWith(`${binding.id}-`) && name.endsWith('.json'))) {
+    const stored = await readJson<DraftRecord>(join(draftDir(), name));
+    const record = await readDraft(stored.intent);
+    if (`${draftKey(record.intent)}.json` !== name || record.intent.fingerprint !== binding.fingerprint) throw new Error('规划登记和授权不符。');
+    const job = jobs.find(job => sameIntent((job as QueueDraftJob).queueDraft, record.intent));
+    if (job && active(job)) activeJobs.push(job.id);
+    calls++;
+    seconds += Math.max(0, (Date.parse(record.ended ?? job?.ended ?? new Date().toISOString()) - Date.parse(record.reserved)) / 1000);
+  }
+  return { calls, seconds, activeJobs };
+}
+
+async function assertDraftOwner(record: DraftRecord, binding: QueueActivationBinding) {
+  const owner = await readDraftOwner(binding.repo);
+  if (!owner || owner.registry !== await planningRegistryFingerprint() || !sameIntent(owner.intent, record.intent)
+    || record.base !== binding.base || !samePath(record.repo, binding.repo) || record.network !== binding.network
+    || !binding.allowDraft || !binding.scope.reviewers.includes(record.reviewer)
+    || await readQueueProjectClaim(binding.repo)) throw new Error('草稿规划项目领取或授权已改变。');
+}
+
+// 派发两端同一身份和题目重读，最后一步持授权锁，暂停不能穿过选手启动。
+export async function withQueueDraftLaunch<T>(intent: QueueDraftIntent, who: string[], launch: (record: DraftRecord) => Promise<T>, job?: string) {
+  return withQueueActivation(authOf(intent), async read => {
+    const binding = await read();
+    return withQueuePlanningLock(binding.repo, async () => {
+      const record = await readDraft(intent);
+      await assertDraftOwner(record, binding);
+      if (record.problem || record.ended || record.proposal || who.length !== 1 || who[0] !== record.reviewer) {
+        throw new Error('规划请求已经收尾或负责人不对应。');
+      }
+      const packet = await buildQueuePlanningPacket(binding.repo, binding.base, record.packet.taskId);
+      if (JSON.stringify(packet) !== JSON.stringify(record.packet)) throw new Error('草稿规划题目已变化。');
+      await (await import('./queue-runtime.ts')).assertQueueCapacity(binding, undefined, 0, job ?? '');
+      await read();
+      if (job) {
+        if (record.job && record.job !== job) throw new Error('只读规划已经登记另一件任务。');
+        record.job = job;
+        await writeJson(draftFile(record.intent), record);
+      }
+      return launch(record);
+    });
+  });
+}
+
+async function releaseDraft(record: DraftRecord, binding: QueueActivationBinding) {
+  await withQueueActivation(authOf(record.intent), async read => {
+    await withQueuePlanningLock(binding.repo, async () => {
+      await assertDraftOwner(record, await read());
+      await rm(await queueDraftOwnerPath(binding.repo));
+    });
+  });
+}
+
+async function planningJob(record: DraftRecord): Promise<Job | undefined> {
+  const jobs = (await listJobs(false)).filter(job => sameIntent((job as QueueDraftJob).queueDraft, record.intent));
+  if (jobs.length > 1 || record.job && jobs[0]?.id !== record.job) throw new Error('草稿请求的派发证据不唯一或已丢失。');
+  const job = jobs[0];
+  if (!job) return undefined;
+  const who = selection(record.reviewer);
+  if (job.project !== record.intent.project || !samePath(job.repo, record.repo) || job.base !== record.base
+    || job.mode !== 'read-only' || !!job.network !== record.network || job.plan?.taskId !== record.packet.taskId
+    || job.who !== who.who || job.effort !== who.effort || !!job.fast !== !!who.fast) throw new Error('草稿请求和负责人任务不符。');
+  return reconcile(job);
+}
+
+async function driveDraft(record: DraftRecord, binding: QueueActivationBinding): Promise<string> {
+  if (record.problem) return record.problem;
+  let job = await planningJob(record);
+  if (!job) {
+    if (record.ended || record.proposal) throw new Error('草稿回包缺少对应的只读任务。');
+    const file = join(draftDir(), `${draftKey(record.intent)}.md`);
+    await writeAtomic(file, record.packet.prompt);
+    const { dispatch } = await import('./dispatch.ts');
+    try {
+      const jobs = await dispatch(file, { who: [record.reviewer], project: binding.project, base: binding.base,
+        ro: true, expectedNetwork: binding.network, kind: '审查', title: `${record.packet.taskId} 首轮规划`,
+        summary: '只读仓库和任务说明，拟定首轮执行说明。',
+        plan: { taskId: record.packet.taskId, spec: `docs/tasks/${record.packet.taskId}.md` }, queueDraft: record.intent });
+      if (jobs.length !== 1) throw new Error('草稿请求没有唯一的任务回执。');
+    } catch (error) {
+      // 派发异常后先找对应的落盘任务；只有确实没登记才能认定没有开始。
+      if (!await planningJob(record)) {
+        record.problem = redactText(error instanceof Error ? error.message : String(error), 300);
+        record.ended = new Date().toISOString();
+        await writeJson(draftFile(record.intent), record);
+        return record.problem;
+      }
+    }
+    job = await planningJob(record);
+  }
+  if (!job) throw new Error('找不到原只读负责人任务。');
+  if (!record.job) {
+    record.job = job.id;
+    await writeJson(draftFile(record.intent), record);
+  }
+  if (active(job)) {
+    try { await (await import('./queue-runtime.ts')).assertQueueCapacity(binding, undefined, 0, job.id); }
+    catch (error) {
+      await (await import('./commands.ts')).stop(job.id, { automatic: true });
+      record.problem = redactText(error instanceof Error ? error.message : String(error), 300);
+      record.ended = new Date().toISOString();
+      await writeJson(draftFile(record.intent), record);
+      return record.problem;
+    }
+    return `${record.packet.taskId} 正在准备首轮规划。`;
+  }
+  if (record.proposal === undefined) {
+    let result: QueuePlanningParse = { ok: false, problem: '只读负责人的任务未成功结束，请检查任务记录。' };
+    if (job.state === 'done' && job.exit === 0) {
+      const path = join(jobDir(job.id), 'report.md');
+      const info = await lstat(path).catch(error => { if (hasCode(error, 'ENOENT')) return null; throw error; });
+      if (info?.isFile() && info.size <= QUEUE_PLAN_REPLY_MAX * 4) {
+        result = parseQueuePlanningReply(await readFile(path, 'utf8'), record.packet.requestId);
+      } else result = { ok: false, problem: '只读负责人回包缺失或超过上限。' };
+    }
+    record.ended = job.ended ?? new Date().toISOString();
+    if (!result.ok || result.kind === 'gap') {
+      record.problem = result.ok ? result.gap : result.problem;
+      await writeJson(draftFile(record.intent), record);
+      return record.problem;
+    }
+    const plan = await (await import('./queue-runtime.ts')).acceptedFor(binding.repo, binding.base, record.packet.taskId, true);
+    record.proposal = bindQueueCapsule(result.capsule, binding.base, plan.pending);
+    await writeJson(draftFile(record.intent), record);
+  }
+  const { publishInitialCapsule } = await import('./lead-capsule.ts');
+  await publishInitialCapsule({ authorization: authOf(record.intent), taskId: record.packet.taskId,
+    specFingerprint: record.packet.specFingerprint, capsuleText: record.proposal });
+  await releaseDraft(record, binding);
+  return `${record.packet.taskId} 首轮规划已发布。`;
+}
+
+export async function resumeQueueDraft(binding: QueueActivationBinding): Promise<string | null> {
+  const owner = await readDraftOwner(binding.repo);
+  if (!owner) return null;
+  if (owner.registry !== await planningRegistryFingerprint()) throw new Error('项目草稿由另一登记库领取。');
+  const record = await readDraft(owner.intent);
+  await assertDraftOwner(record, binding);
+  if (!sameIntent(record.intent, { ...record.intent, id: binding.id, fingerprint: binding.fingerprint, project: binding.project })) {
+    throw new Error('项目草稿仍绑定原授权。');
+  }
+  return driveDraft(record, binding);
+}
+
+export async function advanceQueueDraft(binding: QueueActivationBinding, taskId: string): Promise<string> {
+  const { id, fingerprint, project } = binding;
+  const record = await withQueueActivation({ id, fingerprint, project }, async read => {
+    return withQueuePlanningLock(binding.repo, async () => {
+      const fresh = await read();
+      if (!fresh.allowDraft || await readDraftOwner(binding.repo) || await readQueueProjectClaim(binding.repo)) {
+        throw new Error('项目已有领取或未授权草稿规划。');
+      }
+      await assertQueuePlanningIdleLocked(binding.repo);
+      const queue = await import('./queue-runtime.ts');
+      await queue.assertQueueCapacity(fresh);
+      await queue.acceptedFor(fresh.repo, fresh.base, taskId, true);
+      const reviewer = fresh.scope.reviewers.find(trustedLead);
+      if (!reviewer) throw new Error('桌面授权缺少受信的只读负责人。');
+      const packet = await buildQueuePlanningPacket(fresh.repo, fresh.base, taskId);
+      const intent = { id, fingerprint, project, request: packet.requestId, token: randomUUID() };
+      const prior = await readJson<DraftRecord>(draftFile(intent)).catch(error => { if (hasCode(error, 'ENOENT')) return null; throw error; });
+      const record = prior ? await readDraft(prior.intent) : {
+        intent, packet, reviewer, repo: fresh.repo, base: fresh.base, network: fresh.network, reserved: new Date().toISOString(),
+      };
+      if (JSON.stringify(record.packet) !== JSON.stringify(packet)) throw new Error('草稿题目与原登记不符。');
+      if (!prior) {
+        await mkdir(draftDir(), { recursive: true });
+        await writeJson(draftFile(intent), record);
+      }
+      const owner: DraftOwner = { registry: await planningRegistryFingerprint(), intent: record.intent };
+      await writeJson(await queueDraftOwnerPath(fresh.repo), owner);
+      return record;
+    });
+  });
+  return driveDraft(record, binding);
 }

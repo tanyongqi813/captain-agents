@@ -92,6 +92,9 @@ export type OfflineQueueBinding = { mode: 'offline_fixture'; epoch: string; requ
 export type AutopilotRun = {
   splitExecution?: SplitExecution;
   offlineQueue?: OfflineQueueBinding;
+  queue?: { claim: import('./queue-claim.ts').QueueProjectClaim; start: string; specFingerprint: string;
+    retry?: { source: string; until: string };
+    snapshot: { digest: string; transaction: string } };
   id: string;
   version: 1;
   // 起点：项目、仓库、分支起点提交（照创建那一刻的登记抄下来，之后改登记不影响这一台）。
