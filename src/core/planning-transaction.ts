@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat, readFile, mkdir, realpath, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { hasCode, withLock, writeJson, writeAtomic } from './fsx.ts';
+import { hasCode, matchesHeldLock, withLock, writeJson, writeAtomic } from './fsx.ts';
 import type { AutopilotRun, AutopilotAction } from './autopilot.ts';
 import { paths } from './paths.ts';
 
@@ -214,6 +214,32 @@ export async function replayPlanningFiles(repoInput: string, id: string): Promis
 export async function planningRegistryFingerprint(): Promise<string> {
   return createHash('sha256').update(await realpath(paths().home)).digest('hex');
 }
+
+export async function withQueuePlanningLock<T>(repoInput: string, use: (repo: string) => Promise<T>): Promise<T> {
+  const repo = await realpath(repoInput);
+  await safePath(repo, 'docs/.lock');
+  return withLock(join(repo, 'docs'), () => use(repo));
+}
+
+export async function assertQueuePlanningLockHeld(repo: string): Promise<void> {
+  const rel = 'docs/.lock/owner.json';
+  const owner = await current(repo, rel);
+  if (owner === null || !matchesHeldLock(join(repo, rel), owner)) throw new Error('当前调用未持有项目规划锁。');
+}
+
+// 只查占用，不恢复事务，也不按轮次领取的时限收回项目。
+export async function assertQueuePlanningIdleLocked(repo: string): Promise<void> {
+  await assertQueuePlanningLockHeld(repo);
+  const j = await parseJournal(repo);
+  if (j?.state === 'pending' || j?.lease && !finalClaim(j.lease.state)) throw failure();
+}
+
+export async function queueProjectClaimPath(repo: string, archiveKey?: string): Promise<string> {
+  if (archiveKey === undefined) return safePath(repo, 'docs/.queue-project-claim.json');
+  if (!/^[a-f0-9]{64}$/.test(archiveKey)) throw failure();
+  return safePath(repo, `docs/.queue-project-claims/${archiveKey}.json`);
+}
+
 // 正常消费者共用；写操作调用方持有项目docs锁，read仅核对不创造权利。
 // 同owner重接不等于跨run抢占，期限到期永不授予重新启动权。
 export async function projectClaimLease(run: AutopilotRun, action: AutopilotAction,

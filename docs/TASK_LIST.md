@@ -83,6 +83,7 @@
 | [TASK-078](tasks/TASK-078.md) | 保存与核对无人看守的项目授权 | PASSED_WITH_NOTES | P1 | Medium | TASK-077 | none |
 | [TASK-079](tasks/TASK-079.md) | 授权后发布草稿的首轮规划 | PASSED_WITH_NOTES | P1 | High | TASK-077, TASK-078 | none |
 | [TASK-080](tasks/TASK-080.md) | 冻结与重建验收补丁 | PASSED_WITH_NOTES | P1 | High | TASK-079 | none |
+| [TASK-081](tasks/TASK-081.md) | 无人看守队列的项目级领取 | PASSED_WITH_NOTES | P1 | High | TASK-079 | none |
 
 ## 当前阶段
 
