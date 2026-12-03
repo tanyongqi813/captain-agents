@@ -19,10 +19,11 @@ const patchFile = (run: string, hash: string) => {
   if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error('补丁快照编号无效。');
   return join(autopilotDir(run), 'snapshots', `${hash}.patch`);
 };
-export async function saveAutopilotPatch(run: AutopilotRun, patch: string): Promise<string> {
+export async function saveAutopilotPatch(run: Pick<AutopilotRun, 'id'>, patch: string, directory = autopilotDir(run.id)): Promise<string> {
   if (Buffer.byteLength(patch) > PATCH_LIMIT) throw new Error('候选补丁过大，已保留原副本，请主人接手。');
-  const hash = patchHash(patch); await mkdir(join(autopilotDir(run.id), 'snapshots'), { recursive: true });
-  await writeAtomic(patchFile(run.id, hash), patch); return hash;
+  const hash = patchHash(patch), snapshots = join(directory, 'snapshots');
+  await mkdir(snapshots, { recursive: true });
+  await writeAtomic(join(snapshots, `${hash}.patch`), patch); return hash;
 }
 export async function readAutopilotPatch(run: AutopilotRun, hash: string): Promise<string> {
   if (hash === EMPTY) return '';
@@ -67,6 +68,7 @@ export async function prepareAutopilotWorktree(run: AutopilotRun, role: Autopilo
   try {
   const target = await location(run, role);
   const patch = await readAutopilotPatch(run, hash); // 先确认快照，不能先删成果再发现快照坏了。
+  if (current.queue && patch) await (await import('./accepted-patch.ts')).canonicalAcceptedPatch(run.repo, run.base, patch);
   await noActiveWriter(run, target.worktree);
   let exists = true;
   try { await lstat(target.worktree); } catch (e) { if (hasCode(e, 'ENOENT')) exists = false; else throw e; }
@@ -82,10 +84,14 @@ export async function prepareAutopilotWorktree(run: AutopilotRun, role: Autopilo
     await git(target.worktree, ['apply', '--check', '--', file]);
     await git(target.worktree, ['apply', '--', file]);
   }
-  const left = current.policy.minutes - current.elapsedSeconds / 60 - (Date.now() - started) / 60_000;
+  const runLeft = current.policy.minutes - current.elapsedSeconds / 60 - (Date.now() - started) / 60_000;
+  const left = current.queue ? Math.min(runLeft, await (await import('./queue-runtime.ts')).queueMinutesLeft(current)) : runLeft;
   if (left <= 0) throw new Error('执行时长预算已用完。');
   const prepared = await verifyCommands(target.project.setup, target.worktree, join(autopilotDir(run.id), `${role}-setup.log`), Math.min(left, target.project.verifyTimeoutMinutes ?? 20));
-  if (!prepared.ok || patchHash(await diff(target)) !== hash) throw new Error('自治副本准备失败或准备命令修改了受审文件，请主人处理。');
+  const actual = await diff(target);
+  const changed = current.queue ? (await (await import('./accepted-patch.ts')).compareAcceptedPatchContents(run.repo, run.base, patch, actual)).length > 0
+    : patchHash(actual) !== hash;
+  if (!prepared.ok || changed) throw new Error('自治副本准备失败或准备命令修改了受审文件，请主人处理。');
   return target;
   } finally {
     await updateAutopilot(run.id, current => { current.elapsedSeconds += Math.max(0, (Date.now() - started) / 1000); });
@@ -96,7 +102,12 @@ export async function captureAutopilotPatch(run: AutopilotRun, role: AutopilotRo
   const names = (await git(target.worktree, ['diff', '--no-renames', '--name-only', '-z', run.base, '--'])).split('\0').filter(Boolean);
   names.push(...(await git(target.worktree, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean));
   if (names.some(name => /^docs\/(?:TASK_LIST\.md$|tasks\/)/i.test(name.replaceAll('\\', '/')))) throw new Error('自治执行不能修改任务台账或 Task Spec，已保留候选成果。');
-  return saveAutopilotPatch(run, await diff(target));
+  const patch = await diff(target);
+  if (run.queue) {
+    const { assertQueueWriteSet } = await import('./queue-runtime.ts');
+    await assertQueueWriteSet(run, patch);
+  }
+  return saveAutopilotPatch(run, run.queue ? await (await import('./accepted-patch.ts')).canonicalAcceptedPatch(run.repo, run.base, patch) : patch);
 }
 // dispatch 内只接受角色，不接受路径。来源令牌、选择、起点与权限必须和当前闭环记录完全一致。
 export async function sharedAutopilotWorktree(input: { run: string; token: string }, role: AutopilotRole, who: string[], ro: boolean, project: string, base: string, network: boolean) {

@@ -16,6 +16,8 @@ import type { AutopilotDeps } from './autopilot-engine-types.ts';
 import { selectOf, depsOf } from './autopilot-engine-services.ts';
 import { cursorTrialLostNote, inspectJobs } from './autopilot-engine-evidence.ts';
 import { ACTION_LOCK_WAIT_MS, exhaust, recordUsage, settle } from './autopilot-engine-actions.ts';
+import { withQueueProjectClaim } from './queue-claim.ts';
+import { assertQueueActionJobs, assertQueueCorrectionSource, canRetryQueueJob, queueJobStillRunning } from './queue-runtime.ts';
 
 // 只消费显式离线预留。starting无证据不能推断从未启动：保守停止，绝不重发。
 export async function startWriterHandoff(run: AutopilotRun, action: AutopilotAction, deps: AutopilotDeps): Promise<'acted' | 'waiting' | 'ended'> {
@@ -67,6 +69,7 @@ async function endedPlanningProcess(run: AutopilotRun, id: string): Promise<bool
 export async function startPlanningAction(run: AutopilotRun, action: AutopilotAction, deps: AutopilotDeps): Promise<'acted' | 'ended' | 'waiting'> {
   if ((!deps.offlinePlanningStart && !deps.flow?.correction) || !deps.start || !deps.find) throw new Error('规划启动仅接受显式离线替身或完整发布执行适配器，真实启动仍关闭。');
   // 与CLAIMED发布共用项目锁，原action锁已由调用方持有；不创建另一套领取令牌。
+  if (run.queue) return withQueueProjectClaim(run.queue.claim, () => startPlanningActionLocked(run, action, deps));
   return withLock(join(run.repo, 'docs'), () => startPlanningActionLocked(run, action, deps), ACTION_LOCK_WAIT_MS);
 }
 
@@ -110,7 +113,8 @@ async function startPlanningActionLocked(run: AutopilotRun, action: AutopilotAct
     if (p.restart) {
       if (!recoveryEnabled || !resumeEnabled || !fallbackEnabled) throw new Error('规划恢复只接受显式离线适配器。');
       if ((deps.now?.() ?? Date.now()) < Date.parse(p.restart.until)) return 'waiting';
-      if (!await endedPlanningProcess(run, p.restart.job)) throw new Error('原进程退出证据已变化，未恢复。');
+      if (run.queue) await assertQueueCorrectionSource(run, action, p.restart.job);
+      else if (!await endedPlanningProcess(run, p.restart.job)) throw new Error('原进程退出证据已变化，未恢复。');
       await readAutopilotPatch(run, p.candidate);
       if (await captureAutopilotPatch(run, 'writer') !== p.candidate) throw new Error('恢复候选补丁已变化，未恢复。');
       fallback = p.restart.job;
@@ -122,25 +126,32 @@ async function startPlanningActionLocked(run: AutopilotRun, action: AutopilotAct
       if (fallbackEnabled) await readAutopilotPatch(run, p.candidate);
       if (job.autopilot?.run !== run.id || job.autopilot.token !== prior.token || job.autopilotRole !== 'writer'
         || job.repo !== run.repo || job.project !== run.project || job.worktree !== writer.worktree
-        || !['done', 'failed'].includes(job.state) || job.stopRequested || job.termination
+        || !['done', 'failed'].includes(job.state) || job.stopRequested || !run.queue && job.termination
         || await captureAutopilotPatch(run, 'writer') !== p.candidate) throw new Error('原会话或候选补丁已变化，未续跑。');
+      if (run.queue) {
+        if (queueJobStillRunning(job)) return 'waiting';
+        await assertQueueCorrectionSource(run, action, job.id);
+      }
       if (normal && p.fallback) {
         if (p.fallback !== job.id) throw new Error('会话回退来源已变化。');
         fallback = job.id;
       } else {
-      const saved = await rememberSession(job);
-      if (!saved.session) {
-        if (normal) {
-          await updateAutopilot(run.id, r => {
-            if (r.action?.token !== action.token) throw new Error('规划启动令牌已变化。');
-            advance(r, { kind: 'owner', code: 'resume_unverified', note: '原写手会话缺失，已保留新规划和原副本，请主人接手。' });
-          });
-          await recoverEndedProjectClaimLocked(await readAutopilot(run.id));
-          return 'ended';
+        const saved = await rememberSession(job);
+        // 非队列的手动路径缺会话仍交给主人。队列先照原续接请求走，未启动的结构化拒绝由启动器交回。
+        if (!saved.session && !run.queue) {
+          if (normal) {
+            await updateAutopilot(run.id, r => {
+              if (r.action?.token !== action.token) throw new Error('规划启动令牌已变化。');
+              advance(r, { kind: 'owner', code: 'resume_unverified', note: '原写手会话缺失，已保留新规划和原副本，请主人接手。' });
+            });
+            await recoverEndedProjectClaimLocked(await readAutopilot(run.id));
+            return 'ended';
+          }
+          if (!fallbackEnabled) throw new Error('原会话缺失，未续跑。');
+          fallback = job.id;
+        } else {
+          rounds = [{ job: job.id, round: (saved.resume?.round ?? 1) + 1 }];
         }
-        if (!fallbackEnabled) throw new Error('原会话缺失，未续跑。');
-        fallback = job.id;
-      } else rounds = [{ job: job.id, round: (saved.resume?.round ?? 1) + 1 }];
       }
     }
     try { await projectClaimLease(run, action, 'prepared'); }
@@ -205,6 +216,7 @@ async function startPlanningActionLocked(run: AutopilotRun, action: AutopilotAct
     jobs = result.jobs;
   }
   if (!jobs?.length || new Set(jobs).size !== jobs.length) throw new Error('规划启动证据缺失。');
+  if (run.queue) await assertQueueActionJobs(run, action, jobs);
   for (const id of jobs) {
     const job = await readJob(id);
     if (job.autopilot?.run !== run.id || job.autopilot.token !== action.token || job.autopilotRole !== 'writer'
@@ -226,6 +238,7 @@ async function startPlanningActionLocked(run: AutopilotRun, action: AutopilotAct
   });
   const state = await inspectJobs(jobs);
   if (state === 'running') return 'waiting';
+  if (run.queue && queueJobStillRunning(await readJob(jobs[0]))) return 'waiting';
   const cold = state === 'failed' ? (await Promise.all(jobs.map(readJob))).map(cursorTrialLostNote).find(Boolean) : undefined;
   let patch: string | undefined;
   if (!cold) {
@@ -235,7 +248,8 @@ async function startPlanningActionLocked(run: AutopilotRun, action: AutopilotAct
   const finished = await readAutopilot(run.id);
   const recover = recoveryEnabled && resumeEnabled && fallbackEnabled
     && state === 'failed' && patch === p.candidate && jobs.length === 1
-    && canRetry(finished, action.node) && !dispatchBudget(finished) && await endedPlanningProcess(finished, jobs[0]);
+    && canRetry(finished, action.node) && !dispatchBudget(finished)
+    && (run.queue ? await canRetryQueueJob(finished, await readJob(jobs[0]), action) : await endedPlanningProcess(finished, jobs[0]));
   let restarted = false;
   await updateAutopilot(run.id, r => {
     if (isEndedState(r.state) || r.action?.token !== action.token || !r.action.planning) throw new Error('规划收尾令牌已经失效。');

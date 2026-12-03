@@ -5,7 +5,7 @@ import { active, readCursorStallRecord, readJob, reconcile } from './job.ts';
 import type { Job } from './job.ts';
 import { jobDir } from './paths.ts';
 import { samePath } from './platform.ts';
-import { advance, diagnosesOf, dispatchBudget, isEndedState, newToken, readAutopilot, updateAutopilot } from './autopilot.ts';
+import { advance, diagnosesOf, dispatchBudget, exceededBudget, isEndedState, newToken, readAutopilot, updateAutopilot } from './autopilot.ts';
 import type { AutopilotAction, AutopilotAttempt, AutopilotRun, BudgetLimit } from './autopilot.ts';
 import { redactText } from './autopilot-diagnosis.ts';
 import type { OwnerCode } from './autopilot-diagnosis.ts';
@@ -55,7 +55,7 @@ export async function exhaust(id: string, limit: BudgetLimit, deps: AutopilotDep
 }
 
 // 资格复核失败时仍持动作锁。登记的任务号和按令牌找回的任务都要核对归属。
-export async function stopIneligibleLead(run: AutopilotRun, authority: string, deps: AutopilotDeps): Promise<'ended'> {
+export async function stopIneligibleLead(run: AutopilotRun, authority: string, deps: AutopilotDeps, detail?: string): Promise<'ended'> {
   const runner = depsOf(deps), action = run.action;
   if (run.splitExecution) {
     const { stopSplitExecutionJobs } = await import('./split-execution.ts');
@@ -90,7 +90,8 @@ export async function stopIneligibleLead(run: AutopilotRun, authority: string, d
         : current.flow?.reviews.find(item => item.token === review?.token);
       if (entry && !entry.jobs?.length) entry.jobs = recovered;
     }
-    const note = `本次自动负责人 ${authority} 已不可用，已停止自动推进，任务和副本保留，请主人接手。`;
+    const note = detail ? `队列停止：${redactText(detail, 180)} 任务和副本保留。`
+      : `本次自动负责人 ${authority} 已不可用，已停止自动推进，任务和副本保留，请主人接手。`;
     advance(current, { kind: 'blocked', note: stopFailed ? `${note} 有任务未能确认停止，请查看任务状态。` : note });
   });
   return 'ended';
@@ -163,6 +164,14 @@ export async function startAction(id: string, action: AutopilotAction, deps: Aut
     : undefined;
   let rounds: { job: string; round: number }[] | undefined;
   try {
+  const retry = run.queue?.retry, prior = run.attempts.at(-2);
+  if (retry && prior?.token === retry.source) {
+    const { canRetryQueueJob } = await import('./queue-runtime.ts');
+    const previous = await readJob(prior.jobs![0]);
+    if ((deps.now?.() ?? Date.now()) < Date.parse(retry.until)
+      || !await canRetryQueueJob(run, previous, { ...prior, phase: 'execute' })
+      || await captureAutopilotPatch(run, 'writer') !== run.flow!.accepted) throw new Error('写手退出或副本证据已经变化，未重试。');
+  }
   if (action.mode === 'retry') {
     const changes = action.retrySource?.length ? await runner.changes(action.retrySource).catch(() => null) : null;
     if (changes === null || changes > 0) {
@@ -187,6 +196,7 @@ export async function startAction(id: string, action: AutopilotAction, deps: Aut
     }
   }
     const boundedPrompt = run.flow?.lead && action.mode === 'continue' ? currentLeadCapsule(run.flow.lead).text : action.prompt;
+    if (run.queue) await (await import('./queue-runtime.ts')).withQueueRun(run, async () => {}, action);
     const { jobs } = await runner.start({
       run: id, token: action.token, project: run.project, taskId: run.taskId, who: run.who, ro: run.ro,
       node: action.node, attempt: action.attempt,
@@ -195,6 +205,7 @@ export async function startAction(id: string, action: AutopilotAction, deps: Aut
       ...(previous?.length ? { previous: [...previous] } : {}),
       ...(rounds?.length ? { rounds } : {}),
     });
+    if (run.queue) await (await import('./queue-runtime.ts')).assertQueueActionJobs(run, action, jobs);
     await updateAutopilot(id, current => {
       if (current.action?.token !== action.token) return;
       current.action.jobs = jobs;
@@ -203,6 +214,16 @@ export async function startAction(id: string, action: AutopilotAction, deps: Aut
     return 'acted';
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (run.queue) {
+      const found = await runner.find(run, action);
+      if (found) {
+        await (await import('./queue-runtime.ts')).assertQueueActionJobs(run, action, found);
+        await updateAutopilot(id, current => {
+          if (current.action?.token === action.token) current.action.jobs = found;
+        });
+        return 'acted';
+      }
+    }
     await updateAutopilot(id, current => {
       if (current.action?.token !== action.token) return;
       const attempt = current.attempts.at(-1);
@@ -378,6 +399,9 @@ export async function settle(id: string, action: AutopilotAction, jobs: string[]
       return;
     }
   }
+  const queueRetry = before.queue && outcome === 'failed' && candidate === before.flow?.accepted
+    && records.length === 1 && records[0] !== null
+    && (await (await import('./queue-runtime.ts')).canRetryQueueJob(before, records[0]));
   await updateAutopilot(id, run => {
     if (run.action?.token !== action.token) return;
     const attempt: AutopilotAttempt | undefined = run.attempts.find(item => item.token === action.token);
@@ -388,6 +412,11 @@ export async function settle(id: string, action: AutopilotAction, jobs: string[]
     delete run.action;
     // 等恢复的登记（推进器中途没了）：先把状态接回"在干"，再把这一次的结果记账，否则转移会被状态机拒掉。
     if (run.state === 'recovering') advance(run, { kind: 'resume' });
+    if (queueRetry && run.queue && node && node.retries === 0 && !exceededBudget(run)) {
+      node.retries++;
+      run.queue.retry = { source: action.token, until: new Date(Date.parse(records[0]!.ended!) + 5_000).toISOString() };
+      return;
+    }
     if (outcome === 'done') {
       // 骨架：这一步做完了，但自动审查与验收还没接（TASK-009/TASK-011 的范围之外），结果交给主人。
       if (!advance(run, { kind: 'done' })) return;

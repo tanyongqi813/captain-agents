@@ -222,7 +222,7 @@ test('真实应用：主人决定和留言落盘、菜单栏、通知、安全�
     assert.equal(preferences.contextIsolation, true); assert.equal(preferences.sandbox, true);
     assert.equal(preferences.nodeIntegration, false); assert.equal(preferences.webSecurity, true);
     assert.deepEqual(await page.evaluate(() => [typeof Reflect.get(window, 'require'), typeof Reflect.get(window, 'process'), typeof Reflect.get(window, '__xaE2E')]), ['undefined', 'undefined', 'undefined']);
-    assert.deepEqual(await page.evaluate(() => Object.keys(window.xa).sort()), ['appInfo', 'autopilotStart', 'autopilotStop', 'chatCreate', 'chatRename', 'chatSay', 'chatStop', 'cliInstall', 'cliStatus', 'comment', 'connect', 'connectStatus', 'copyIntro', 'decide', 'deepseekLogin', 'deepseekModels', 'disconnect', 'feishuConnect', 'feishuDisconnect', 'feishuStatus', 'feishuTest', 'getSettings', 'getView', 'isolationFix', 'modelsAdd', 'modelsKeep', 'modelsRefresh', 'onOpen', 'onUpdate', 'onView', 'openPlace', 'places', 'planDispatch', 'planOpenSpec', 'projectCheck', 'projectChoose', 'projectChooseRules', 'projectOpen', 'projectRegister', 'projectRemove', 'projectUpdate', 'redo', 'refreshQuota', 'setAutoUpdateCheck', 'setNetworkAllowed', 'setSettings', 'stop', 'teamSay', 'teamStop', 'updateCheck', 'updateDownload', 'updateRestart']);
+    assert.deepEqual(await page.evaluate(() => Object.keys(window.xa).sort()), ['appInfo', 'autopilotStart', 'autopilotStop', 'chatCreate', 'chatRename', 'chatSay', 'chatStop', 'cliInstall', 'cliStatus', 'comment', 'connect', 'connectStatus', 'copyIntro', 'decide', 'deepseekCatalogConsent', 'deepseekLogin', 'deepseekModels', 'disconnect', 'feishuConnect', 'feishuDisconnect', 'feishuStatus', 'feishuTest', 'getSettings', 'getView', 'isolationFix', 'modelsAdd', 'modelsKeep', 'modelsRefresh', 'onOpen', 'onUpdate', 'onView', 'openPlace', 'places', 'planDispatch', 'planOpenSpec', 'projectCheck', 'projectChoose', 'projectChooseRules', 'projectOpen', 'projectRegister', 'projectRemove', 'projectUpdate', 'queueConsentRead', 'queueConsentRecord', 'queueConsentRevoke', 'redo', 'refreshQuota', 'setAutoUpdateCheck', 'setDeepseekCatalogConsent', 'setNetworkAllowed', 'setSettings', 'stop', 'teamSay', 'teamStop', 'updateCheck', 'updateDownload', 'updateRestart']);
     // 接入 AI：后台只认四个名字，别的一律拒绝，不碰任何文件。
     for (const bad of ['../../etc', 'CLAUDE', '']) assert.match(await page.evaluate(async ai => { try { await window.xa.connect(ai as never); return 'ok'; } catch (e) { return String(e); } }, bad), /只收一个 AI 名字/);
     assert.match(await page.evaluate(async () => { try { await window.xa.disconnect('x' as never); return 'ok'; } catch (e) { return String(e); } }), /只收一个 AI 名字/);
@@ -497,8 +497,8 @@ test('真实应用：主人决定和留言落盘、菜单栏、通知、安全�
       // 还原默认值，后续既有截图继续使用同一组数据。
       await quotaStop.selectOption('80');
       await page.waitForFunction(async () => (await window.xa.getSettings()).limits.quotaStop === 80);
-      assert.deepEqual(await page.locator('[data-who]').evaluateAll(rows => rows.map(r => r.getAttribute('data-who'))), ['codex', 'codex-luna', 'grok', 'cursor-grok', 'cursor-opus', 'cursor-sonnet', 'kimi', 'deepseek', 'deepseek-flash']);
-      assert.equal(await page.getByRole('switch', { name: '启用' }).count(), 9);
+      assert.deepEqual(await page.locator('[data-who]').evaluateAll(rows => rows.map(r => r.getAttribute('data-who'))), ['codex', 'codex-luna', 'grok', 'cursor-grok', 'cursor-opus', 'cursor-sonnet', 'kimi', 'claude-opus', 'claude-sonnet', 'deepseek', 'deepseek-flash']);
+      assert.equal(await page.getByRole('switch', { name: '启用' }).count(), 11);
       // DeepSeek 组在最下面：只开高档，没有快速版，组头不写用量（按用量扣它自己的余额）。
       await page.locator('[data-who="deepseek-flash"]').scrollIntoViewIfNeeded();
       await shot(variant.name, 'settings-workers-deepseek');

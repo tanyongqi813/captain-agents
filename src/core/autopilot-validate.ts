@@ -11,6 +11,7 @@ import type {
 } from './autopilot-types.ts';
 import { validateBudgetCounters, validatePolicy } from './autopilot-budget.ts';
 import { validateRunState } from './autopilot-transition.ts';
+import { checkedQueueClaim } from './queue-claim.ts';
 
 type ValidationDependencies =
   Pick<typeof import('./workers.ts'), 'selection'> &
@@ -56,6 +57,22 @@ export function validateRun(
       || ![q.epoch, q.request].every(x => typeof x === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(x))
       || typeof q.source !== 'string' || !/^[0-9a-f]{64}$/.test(q.source) || run.network !== false || run.ro !== false
       || (run.flow as AutopilotFlow)?.version !== 2 || (run.flow as AutopilotFlow)?.lead?.origin.fingerprint !== q.source) throw bad('离线队列归属无效');
+  }
+  if (run.queue !== undefined) {
+    const queue = run.queue as NonNullable<AutopilotRun['queue']>;
+    const lead = (run.flow as AutopilotFlow | undefined)?.lead;
+    if (!queue || Object.keys(queue).sort().join(',') !== (queue.retry ? 'claim,retry,snapshot,specFingerprint,start' : 'claim,snapshot,specFingerprint,start')
+      || run.offlineQueue || run.ro !== false
+      || !lead || typeof queue.start !== 'string' || !/^[a-f0-9]{64}$/.test(queue.start)
+      || typeof queue.specFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(queue.specFingerprint)
+      || !queue.snapshot || !/^[a-f0-9]{64}$/.test(queue.snapshot.digest)
+      || queue.snapshot.transaction !== `plan:${lead.origin.taskId}:${lead.origin.attempt}:${lead.origin.fingerprint}`) throw bad('队列运行绑定无效');
+    if (queue.retry && (Object.keys(queue.retry).sort().join(',') !== 'source,until' || !isText(queue.retry.source, 200)
+      || !isWhen(queue.retry.until))) throw bad('队列退避记录无效');
+    let claim;
+    try { claim = checkedQueueClaim(queue.claim, run.repo); } catch { throw bad('队列领取记录无效'); }
+    if (claim.runId !== id || claim.project !== run.project || claim.taskId !== run.taskId || claim.base !== run.base
+      || claim.attempt !== lead.origin.attempt || claim.capsuleFingerprint !== lead.origin.fingerprint) throw bad('队列运行和项目领取不符');
   }
   if (typeof run.network !== 'boolean') throw bad('联网快照不是真假值');
   if (typeof run.ro !== 'boolean') throw bad('只读快照不是真假值');
@@ -259,6 +276,9 @@ export function validateRun(
         }
       }
       const nextPrompt = run.nextPrompt as AutopilotRun['nextPrompt'];
+      const queueRetry = (run.queue as AutopilotRun['queue'])?.retry;
+      if (queueRetry && (!((run.attempts as AutopilotAttempt[]).some(attempt => attempt.token === queueRetry.source
+        && attempt.outcome === 'failed' && attempt.jobs?.length === 1)) || nodes[0]?.retries !== 1)) throw bad('队列退避缺少失败轮次');
       const boundedContinue = nextPrompt === undefined || nextPrompt.node === run.taskId
         && nextPrompt.mode === 'continue' && nextPrompt.prompt === leadContinueMarker(currentCapsule);
       const boundedAction = pendingAction?.mode === undefined || pendingAction.mode === 'continue'

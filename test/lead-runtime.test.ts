@@ -68,7 +68,7 @@ if(job.autopilotRole==='reviewer'&&process.env.XA_LEAD_REVIEW_PAUSE==='1')setInt
 if(job.autopilotRole==='writer'&&process.env.XA_LEAD_WRITER_FAIL==='1')process.exitCode=1;
 if(job.autopilotRole==='reviewer'&&process.env.XA_LEAD_REVIEW_FAIL==='1')process.exitCode=1;
 `;
-async function world(t: TestContext, options: { action?: string; writerFail?: boolean; writerNoChange?: boolean; reviewerFail?: boolean; reviewerPause?: boolean; reviewer?: string; verify?: string[]; lead?: boolean; policy?: string; canonical?: boolean; fallbackWriters?:string[]; splitFiles?:boolean } = {}) {
+async function world(t: TestContext, options: { action?: string; writerFail?: boolean; writerNoChange?: boolean; reviewerFail?: boolean; reviewerPause?: boolean; reviewer?: string; verify?: string[]; lead?: boolean; policy?: string; canonical?: boolean; fallbackWriters?:string[]; splitFiles?:boolean; created?: Date } = {}) {
   const c = await context(t), fake = join(c.temp, 'lead-worker.mjs'); await writeFile(fake, worker);
   const env: NodeJS.ProcessEnv = { ...c.env, XAGENTS_FAKE_WORKER: fake, XA_LEAD_ACTION: options.action ?? 'accept', XA_LEAD_WRITER_FAIL: options.writerFail ? '1' : '0', XA_LEAD_REVIEW_FAIL: options.reviewerFail ? '1' : '0', XA_LEAD_NO_CHANGE: options.writerNoChange ? '1' : '0', XA_LEAD_REVIEW_PAUSE: options.reviewerPause ? '1' : '0' };
   const names = Object.keys(env).filter(k => process.env[k] !== env[k]);
@@ -96,7 +96,7 @@ async function world(t: TestContext, options: { action?: string; writerFail?: bo
     await writeClaudeCredentials({ schema: 1, mode: 'api_key', token: 'offline-claude-fixture' });
     await writeSettings({ workers: { 'claude-opus': { enabled: true, efforts: ['high'], fast: false } } });
   }
-  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-001', who: ['codex:high'], reviewer: options.reviewer ?? 'codex-luna:high', leadReview: options.lead !== false, policy: options.policy ?? 'long', ...(options.fallbackWriters?{fallbackWriters:options.fallbackWriters}:{}) });
+  const run = await createAutopilot({ project: 'demo', taskId: 'TASK-001', who: ['codex:high'], reviewer: options.reviewer ?? 'codex-luna:high', leadReview: options.lead !== false, policy: options.policy ?? 'long', ...(options.fallbackWriters?{fallbackWriters:options.fallbackWriters}:{}) }, options.created);
   return { ...c, env, run, cap:actualCap, capsulePath, head };
 }
 async function next(id: string, deps: AutopilotDeps = {}) {
@@ -744,7 +744,7 @@ for (const outcome of ['done', 'failed', 'blocked'] as const) test(`负责人运
 });
 
 test('负责人运行：两个运行争同一规划只有一个认领，停止后不派活', async t => {
-  const c = await world(t, { action: 'correct', canonical: true });
+  const c = await world(t, { action: 'correct', canonical: true, created: new Date('2025-01-01T00:00:00Z') });
   // 同一登记库本来就拒绝同任务双run；真正的两工作台竞争需独立登记库，不能绕过该保护。
   const secondHome = join(c.temp, 'second-registry');
   const inSecond = async <T>(fn: () => Promise<T>): Promise<T> => {
@@ -753,9 +753,9 @@ test('负责人运行：两个运行争同一规划只有一个认领，停止�
   };
   const second = await inSecond(async () => {
     await ensureHome(); await addProject('demo', c.repo, { worktreeRoot: '.worktrees', verify: ['node -e "process.exit(0)"'] });
-    // 独立登记库的创建时间取已过去一分钟：身份不同且更新不早于创建，不改真实时钟。
+    // 固定另一登记库的时间，两个运行的副本编号始终不同。
     return createAutopilot({ project: 'demo', taskId: 'TASK-001', who: ['codex:high'],
-      reviewer: 'codex-luna:high', leadReview: true, policy: 'long' }, new Date(Date.now() - 60_000));
+      reviewer: 'codex-luna:high', leadReview: true, policy: 'long' }, new Date('2025-01-01T00:01:00Z'));
   });
   const runs = [c.run.id, second.id];
   await next(runs[0]); await next(runs[0]); await next(runs[0]);
@@ -776,11 +776,12 @@ test('负责人运行：两个运行争同一规划只有一个认领，停止�
   for (const child of children) assert.equal(child.code, 0, child.stderr);
   assert.deepEqual(children.map(x => x.stdout).sort(), ['claimed', 'refused']);
   const current = [await readAutopilot(runs[0]), await inSecond(() => readAutopilot(runs[1]))];
-  const winner = current.find(r => r.flow!.lead!.decisions.length === 1)!;
-  const loser = current.find(r => r.id !== winner.id)!;
+  const winnerIndex = children.findIndex(child => child.stdout === 'claimed');
+  const loserIndex = children.findIndex(child => child.stdout === 'refused');
+  const winner = current[winnerIndex], loser = current[loserIndex];
+  assert.equal(winner.flow!.lead!.decisions.length, 1);
   assert.equal(winner.action!.planning!.stage, 'prepared');
   assert.equal(loser.flow!.lead!.decisions.length, 0); assert.equal(loser.action!.phase, 'review');
-  const loserIndex = runs.indexOf(loser.id), winnerIndex = runs.indexOf(winner.id);
   await atHome(loserIndex, async () => {
     const loserReport = await readFile(join(jobDir(loser.action!.jobs![0]), 'report.md'), 'utf8');
     await assert.rejects(consumeOfflineLeadCorrection(loser.id, loser.action!.token, loserReport, { mode: 'offline_fixture', prepareStart: true }));
