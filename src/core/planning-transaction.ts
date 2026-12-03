@@ -145,8 +145,8 @@ async function complete(repo: string, j: Journal, boundary?: (n: number) => Prom
   await writeJson(marker(repo), { ...j, state: 'committed' });
   await boundary?.(j.writes.length + 1);
 }
-// 仅由显式离线发布消费者调用；不启动选手、不替代租约或项目权限。
-export async function commitPlanningFiles(repoInput: string, id: string, writes: PlanningWrite[], boundary?: (n: number) => Promise<void>, guards?: PlanningGuard[], claim?: ProjectClaim, continuation?: typeof splitContinuation) {
+// 发布规划不启动选手。新事务可在项目锁内复核额外前置条件，原文比较与恢复仍由事务负责。
+export async function commitPlanningFiles(repoInput: string, id: string, writes: PlanningWrite[], boundary?: (n: number) => Promise<void>, guards?: PlanningGuard[], claim?: ProjectClaim, continuation?: typeof splitContinuation, beforeNewWrite?: () => Promise<void>) {
   const repo = await realpath(repoInput);
   const at = Date.now();
   const j = validate(structuredClone({ schema: 1, id, state: 'pending', writes, digest: digest(writes, guards, claim), ...(guards ? { guards } : {}), ...(claim ? { claim, lease: { action: null, at, until: at + 30000, state: 'reserved', jobs: [] } } : {}) }));
@@ -170,6 +170,7 @@ export async function commitPlanningFiles(repoInput: string, id: string, writes:
       if (!prior || old.digest !== j.digest) throw failure();
       return; // 历史结果不是当前制品的重写或启动授权。
     }
+    await beforeNewWrite?.();
     for (const w of j.writes) if (await current(repo, w.rel) !== w.before) throw failure();
     await checkGuards(repo, j);
     if (prior) { await archive(repo, prior, receipts); await boundary?.(-1); }

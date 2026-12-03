@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { assembleHandoff, capsuleFingerprint, contractMetadata, parseTaskList, sourceAnchors, loadHandoffFiles, strictCapsuleAllowlist } from './task-plan.ts';
+import { assembleHandoff, capsuleFingerprint, contractMetadata, parseTaskList, sourceAnchors, loadHandoffFiles, readDispatchCapsule, strictCapsuleAllowlist } from './task-plan.ts';
 import { anchorsInCommit, selectQueuePlanningCandidate } from './queue-planning.ts';
 import { commitPlanningFiles, replayPlanningFiles, planningRegistryFingerprint } from './planning-transaction.ts';
 import type { HandoffFiles, SplitRelation } from './task-plan.ts';
@@ -9,6 +9,8 @@ import type { ProjectClaim, PlanningWrite } from './planning-transaction.ts';
 import { buildLeadReviewPacket, parseLeadReview } from './lead-review.ts';
 import type { LeadReviewBinding } from './lead-review.ts';
 import { withProjectCorrectionPermission } from './project.ts';
+import { withQueueActivation } from './queue-consent.ts';
+import type { QueueConsentRef } from './queue-consent.ts';
 
 export type LeadCapsuleInput = {
   files: HandoffFiles;
@@ -470,4 +472,54 @@ export async function previewInitialCapsuleWrites(repo: string, taskId: string, 
     { rel: spec.rel, before: spec.text, after: specAfter },
     { rel, before: null, after: capsuleText },
   ];
+}
+
+type InitialCapsulePublication = {
+  authorization: QueueConsentRef & { project: string };
+  taskId: string;
+  specFingerprint: string;
+  capsuleText: string;
+};
+
+// 发布证据只说明规划已写入并通过重读，后续领取与派发仍有自己的入口。
+export async function publishInitialCapsule(input: InitialCapsulePublication, fixture?: Pick<OfflinePublication, 'mode' | 'boundary'>) {
+  const { authorization, taskId, specFingerprint, capsuleText } = input;
+  if (typeof taskId !== 'string' || !/^TASK-\d{1,30}$/.test(taskId)
+    || typeof specFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(specFingerprint)
+    || typeof capsuleText !== 'string' || !capsuleText.trim()) throw new Error('首轮发布范围无效。');
+  if (fixture && fixture.mode !== 'offline_fixture') throw new Error('只在离线测试中注入事务中断。');
+
+  return withQueueActivation(authorization, async readActivation => {
+    const binding = await readActivation();
+    if (!binding.allowDraft) throw new Error('激活同意未开放草稿发布。');
+    const { repo, branch, base, project, id, fingerprint } = binding;
+    const requestId = createHash('sha256').update(JSON.stringify([
+      'initial-capsule', project, repo, branch, base, id, fingerprint, taskId, specFingerprint, capsuleText,
+    ])).digest('hex');
+    const rel = capPath(taskId, '01');
+    const { preparePlanningSnapshot } = await import('./plan-dispatch.ts');
+    const { assertCapsuleInStart } = await import('./dispatch.ts');
+    let snapshot: Awaited<ReturnType<typeof preparePlanningSnapshot>> | undefined;
+
+    if (!await replayPlanningFiles(repo, requestId)) {
+      const preview = () => previewInitialCapsuleWrites(repo, taskId, base, specFingerprint, capsuleText);
+      const writes = await preview();
+      await commitPlanningFiles(repo, requestId, writes, fixture?.boundary, undefined, undefined, undefined, async () => {
+        const checked = await preview();
+        if (JSON.stringify(checked) !== JSON.stringify(writes)) throw new Error('首轮发布预检已变化，请重新核对。');
+        const capsule = { taskId, attempt: '01', rel, text: capsuleText,
+          fingerprint: capsuleFingerprint(capsuleText), anchors: sourceAnchors(capsuleText) };
+        snapshot = await preparePlanningSnapshot(repo, base, capsule);
+        await assertCapsuleInStart(repo, base, { ...capsule, snapshot });
+        // 包括等待项目锁以及准备快照期间的授权到期和起点变化。
+        if (!(await readActivation()).allowDraft) throw new Error('激活同意未开放草稿发布。');
+      });
+    }
+
+    const capsule = await readDispatchCapsule(repo, taskId);
+    if (capsule.attempt !== '01' || capsule.rel !== rel || capsule.text !== capsuleText) throw new Error('当前执行说明已变化，不能返回首轮发布证据。');
+    snapshot ??= await preparePlanningSnapshot(repo, base, capsule);
+    await assertCapsuleInStart(repo, base, { ...capsule, snapshot });
+    return { capsule, snapshot };
+  });
 }

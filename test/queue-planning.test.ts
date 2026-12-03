@@ -1,14 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, readlink, symlink, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, readdir, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import type { TestContext } from 'node:test';
-import { context } from './helpers.ts';
-import { previewInitialCapsuleWrites } from '../src/core/lead-capsule.ts';
+import { context, exec } from './helpers.ts';
+import { matchesHeldLock } from '../src/core/fsx.ts';
+import { previewInitialCapsuleWrites, publishInitialCapsule } from '../src/core/lead-capsule.ts';
+import { commitPlanningFiles } from '../src/core/planning-transaction.ts';
+import { readPlanningSnapshot } from '../src/core/planning-snapshot.ts';
+import { addProject } from '../src/core/project.ts';
+import { recordQueueConsent, revokeQueueConsent } from '../src/core/queue-consent.ts';
 import { readNextQueuePlanningCandidate } from '../src/core/queue-planning.ts';
 import type { QueuePlanningResult } from '../src/core/queue-planning.ts';
-import { readHandoffReport } from '../src/core/task-plan.ts';
+import { readDispatchCapsule, readHandoffReport } from '../src/core/task-plan.ts';
 import {
   CAPSULE_SECTIONS, MAX_ACCEPTANCE_ITEMS, MAX_SPEC_BYTES, MAX_VERIFICATION_COMMANDS, TASK_SECTIONS,
   assembleHandoff, capsuleFingerprint, loadHandoffFiles, parseTaskList, parseTaskSpec, strictDraftFacts,
@@ -608,4 +613,161 @@ test('无效胶囊、白名单或锚点会被拒绝，且不写仓库', async t 
   await writeTree(c.repo, { 'src/later.ts': 'only-worktree\n' });
   await reject(capsule('TASK-001', { anchor: 'src/later.ts', allowlist: ALLOW }), /工作区里的同名文件不算/);
   assert.equal(await readFile(join(c.repo, 'docs/tasks/TASK-001.md'), 'utf8'), spec);
+});
+
+async function publicationFixture(t: TestContext) {
+  const { c, base } = await commitAnchor(t);
+  const previousHome = process.env.XAGENTS_HOME;
+  process.env.XAGENTS_HOME = c.home;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.XAGENTS_HOME;
+    else process.env.XAGENTS_HOME = previousHome;
+  });
+  const project = 'demo', taskId = 'TASK-001';
+  const specRel = `docs/tasks/${taskId}.md`, capRel = `docs/execution/${taskId}/attempt-01.md`;
+  const spec = specText(taskId, { status: 'DRAFT', contractSections: true });
+  const listRel = 'docs/TASK_LIST.md';
+  const list = taskList([{ id: taskId, status: 'DRAFT', priority: 'P1' }]);
+  await writeTree(c.repo, { [listRel]: list, [specRel]: spec });
+  await addProject(project, c.repo, {});
+  const scope = { projects: [project], concurrency: 1, attempts: 2, minutes: 10, writers: ['codex:high'],
+    reviewers: ['codex-luna:high'], expires: new Date(Date.now() + 3600000).toISOString(), stopOnError: true };
+  const consent = async (allowDraft?: boolean) => {
+    const activation = allowDraft === undefined ? {} : { activation: { allowDraft, network: false, projects: [{ project, branch: 'main', base }] } };
+    const { records: [{ id, fingerprint }] } = await recordQueueConsent({ request: randomUUID(), scope, ...activation });
+    return { id, fingerprint, project };
+  };
+  const input = { authorization: await consent(true), taskId, specFingerprint: capsuleFingerprint(spec), capsuleText: capsule(taskId, { allowlist: ALLOW }) };
+  return { c, base, scope, consent, input, listRel, list, specRel, spec, capRel, journal: join(c.repo, 'docs', '.planning-transaction.json') };
+}
+
+test('首轮发布拒绝缺失、旧版、关闭草稿、撤销、到期、换址和起点变化的授权', async t => {
+  const { c, base, scope, consent, input, journal } = await publicationFixture(t);
+  const revoked = await consent(true);
+  await revokeQueueConsent(revoked.id);
+  await keepQuiet(c, async () => {
+    const reject = (authorization: typeof input.authorization, reason: RegExp) => assert.rejects(publishInitialCapsule({ ...input, authorization }), reason);
+    await reject({ ...input.authorization, id: randomUUID() }, /来源已变化/);
+    await reject({ ...input.authorization, fingerprint: '0'.repeat(64) }, /来源已变化/);
+    await reject(await consent(), /旧队列同意/);
+    await reject(await consent(false), /未开放草稿/);
+    await reject(revoked, /已撤销/);
+    const clock = t.mock.method(Date, 'now', () => Date.parse(scope.expires));
+    try { await reject(input.authorization, /已到期/); }
+    finally { clock.mock.restore(); }
+    await c.git(['update-ref', 'refs/heads/main', c.base]);
+    try { await reject(input.authorization, /分支或起点已变化/); }
+    finally { await c.git(['update-ref', 'refs/heads/main', base]); }
+    const other = await context(t);
+    await addProject(input.authorization.project, other.repo, {});
+    await reject(input.authorization, /项目地址已变化/);
+  });
+  await assert.rejects(readFile(journal), { code: 'ENOENT' });
+  await assert.rejects(readdir(join(c.home, 'planning-snapshots')), { code: 'ENOENT' });
+  assert.deepEqual(await c.jobs(), []);
+});
+
+test('首轮发布只写三份规划，重读同一 READY 胶囊和绑定起点的快照', async t => {
+  const { c, base, input, listRel, specRel, capRel, journal } = await publicationFixture(t);
+  await c.git(['switch', '-c', 'local-work']);
+  await writeTree(c.repo, { 'src/marker.ts': '主人正在改的源码\n' });
+  await c.git(['add', '--', 'src/marker.ts']);
+  await c.git(['commit', '-m', 'other branch']);
+  const head = await c.git(['rev-parse', 'HEAD']);
+  assert.notEqual(head, base);
+  await writeTree(c.repo, { 'src/marker.ts': '主人还没提交的源码\n' });
+  const writes = await previewInitialCapsuleWrites(c.repo, input.taskId, base, input.specFingerprint, input.capsuleText);
+  const published = await publishInitialCapsule(input);
+  assert.deepEqual(published.capsule, await readDispatchCapsule(c.repo, input.taskId));
+  assert.deepEqual(published.capsule, { taskId: input.taskId, attempt: '01', rel: capRel, text: input.capsuleText,
+    fingerprint: capsuleFingerprint(input.capsuleText), anchors: ['src/marker.ts'] });
+  assert.equal((await readPlanningSnapshot({ project: c.repo, base, rel: capRel, ...published.snapshot })).text, input.capsuleText);
+  const transaction = JSON.parse(await readFile(journal, 'utf8'));
+  assert.equal(transaction.state, 'committed');
+  assert.equal(transaction.claim, undefined);
+  assert.deepEqual(transaction.writes, writes);
+  assert.deepEqual(writes.map(w => w.rel), [listRel, specRel, capRel]);
+  for (const w of writes) assert.equal(await readFile(join(c.repo, w.rel), 'utf8'), w.after);
+  assert.equal(await readFile(join(c.repo, 'src/marker.ts'), 'utf8'), '主人还没提交的源码\n');
+  assert.equal(await c.git(['rev-parse', 'HEAD']), head);
+  assert.deepEqual(await c.jobs(), []);
+  await keepQuiet(c, async () => assert.deepEqual(await publishInitialCapsule(input), published));
+});
+
+test('首轮发布拒绝过期说明、首选变化、已存在首轮和其他待恢复事务', async t => {
+  const { c, input, specRel, spec, listRel, list, capRel, journal } = await publicationFixture(t);
+  const reject = (reason: RegExp) => keepQuiet(c, () => assert.rejects(publishInitialCapsule(input), reason));
+  await writeTree(c.repo, { [specRel]: `${spec}\n主人修改。\n` });
+  await reject(/指纹已经变化/);
+  const top = { id: 'TASK-002', status: 'DRAFT', priority: 'P0' };
+  await writeTree(c.repo, { [specRel]: spec, [listRel]: taskList([{ id: input.taskId, status: 'DRAFT', priority: 'P1' }, top]),
+    'docs/tasks/TASK-002.md': specText(top.id, { ...top, contractSections: true }) });
+  await reject(/当前下一项已经是 TASK-002/);
+  await rm(join(c.repo, 'docs/tasks/TASK-002.md'));
+  await writeTree(c.repo, { [listRel]: list, [capRel]: input.capsuleText });
+  await reject(/已有执行或审查记录/);
+  await assert.rejects(readFile(journal), { code: 'ENOENT' });
+  await assert.rejects(commitPlanningFiles(c.repo, 'a'.repeat(64), [{ rel: listRel, before: list, after: `${list}\n` }], async n => {
+    if (n === 0) throw new Error('其他事务中断');
+  }), /其他事务中断/);
+  const pending = await readFile(journal, 'utf8');
+  await reject(/事务未完成/);
+  assert.equal(await readFile(journal, 'utf8'), pending);
+});
+
+test('首轮发布中断时挡住半套规划，冷进程只恢复同一申请并重读快照', async t => {
+  const { c, base, consent, input, specRel, spec, listRel, list, capRel, journal } = await publicationFixture(t);
+  await assert.rejects(publishInitialCapsule(input, { mode: 'offline_fixture', boundary: async n => {
+    if (n !== 1) return;
+    for (const dir of [c.home, join(c.repo, 'docs')]) {
+      const owner = join(dir, '.lock', 'owner.json');
+      assert.equal(matchesHeldLock(owner, await readFile(owner, 'utf8')), true);
+    }
+    await assert.rejects(readDispatchCapsule(c.repo, input.taskId), /事务未完成/);
+    throw new Error('第一份规划写入后中断');
+  } }), /第一份规划写入后中断/);
+  const pending = JSON.parse(await readFile(journal, 'utf8'));
+  assert.equal(pending.state, 'pending');
+  assert.notEqual(await readFile(join(c.repo, listRel), 'utf8'), list);
+  assert.equal(await readFile(join(c.repo, specRel), 'utf8'), spec);
+  await assert.rejects(readFile(join(c.repo, capRel), 'utf8'), { code: 'ENOENT' });
+  const snapshotDir = join(c.home, 'planning-snapshots');
+  const [snapshotFile, ...otherSnapshots] = await readdir(snapshotDir);
+  assert.ok(snapshotFile);
+  assert.deepEqual(otherSnapshots, []);
+  const snapshotBytes = await readFile(join(snapshotDir, snapshotFile), 'utf8');
+
+  const source = new URL('../src/core/lead-capsule.ts', import.meta.url).href;
+  const cold = (request: typeof input) => exec(process.execPath, ['--input-type=module', '-e', `
+    import { publishInitialCapsule } from ${JSON.stringify(source)};
+    process.stdout.write(JSON.stringify(await publishInitialCapsule(${JSON.stringify(request)})));
+  `], c.repo, c.env);
+  await keepQuiet(c, async () => {
+    for (const different of [{ ...input, capsuleText: `${input.capsuleText}\n` }, { ...input, authorization: await consent(true) }]) {
+      const result = await cold(different);
+      assert.equal(result.code, 1);
+      assert.match(result.stderr, /事务未完成/);
+    }
+    const changed = `${spec}\n主人在中断后改动。\n`;
+    await writeTree(c.repo, { [specRel]: changed });
+    try {
+      const conflict = await cold(input);
+      assert.equal(conflict.code, 1);
+      assert.match(conflict.stderr, /事务未完成/);
+      assert.equal(await readFile(join(c.repo, specRel), 'utf8'), changed);
+    } finally { await writeTree(c.repo, { [specRel]: spec }); }
+  });
+
+  const recovered = await cold(input);
+  assert.equal(recovered.code, 0, recovered.stderr);
+  const proof = JSON.parse(recovered.stdout);
+  assert.deepEqual(proof.capsule, await readDispatchCapsule(c.repo, input.taskId));
+  assert.equal(proof.capsule.text, input.capsuleText);
+  assert.deepEqual(JSON.parse(await readFile(journal, 'utf8')), { ...pending, state: 'committed' });
+  assert.equal(`${proof.snapshot.digest}.json`, snapshotFile);
+  assert.equal(await readFile(join(snapshotDir, snapshotFile), 'utf8'), snapshotBytes);
+  assert.deepEqual(await readdir(snapshotDir), [snapshotFile]);
+  assert.equal(await c.git(['rev-parse', 'HEAD']), base);
+  assert.equal(await readFile(join(c.repo, 'src/marker.ts'), 'utf8'), 'marker\n');
+  assert.deepEqual(await c.jobs(), []);
 });

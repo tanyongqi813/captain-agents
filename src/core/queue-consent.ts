@@ -171,11 +171,16 @@ export async function assertOfflineQueueConsent(input: { mode: 'offline_fixture'
 
 // 按编号、指纹和项目重读激活绑定。时间、登记地址、分支起点、归档、联网和选手策略都由平台现读；不启动。
 export async function readQueueActivation(input: unknown): Promise<QueueActivationBinding> {
+  return withQueueActivation(input, read => read());
+}
+
+// 发布时登记锁在外、项目规划锁在内，重读绑定时不重复取登记锁。
+export async function withQueueActivation<T>(input: unknown, use: (read: () => Promise<QueueActivationBinding>) => Promise<T>): Promise<T> {
   if (!keys(input, ['id', 'fingerprint', 'project']) || typeof input.id !== 'string' || !UUID.test(input.id)
     || typeof input.fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(input.fingerprint)
     || typeof input.project !== 'string' || !/^[\p{L}\p{N}_-]{1,64}$/u.test(input.project)) throw new Error('激活同意绑定请求无效。');
   const id = input.id, fingerprint = input.fingerprint, project = input.project;
-  return withLock(paths().home, async () => {
+  return withLock(paths().home, () => use(async () => {
     const record = (await load()).find(r => r.id === id);
     if (!record || record.fingerprint !== fingerprint) throw new Error('激活同意来源已变化。');
     if (!record.activation) throw new Error('旧队列同意不能作为项目激活。');
@@ -196,5 +201,5 @@ export async function readQueueActivation(input: unknown): Promise<QueueActivati
     [...record.scope.writers, ...record.scope.reviewers].forEach(w => checkChoice(settings.workers, selection(w)));
     return { id: record.id, fingerprint: record.fingerprint, project, repo: stored.repo, branch: row.branch, base: row.base,
       allowDraft: record.activation.allowDraft, network: record.activation.network, scope: structuredClone(record.scope) };
-  });
+  }));
 }
