@@ -46,7 +46,7 @@
 | [TASK-040](tasks/TASK-040.md) | 增量执行胶囊编译与边界继承 | PASSED | P1 | High | TASK-039 | none |
 | [TASK-041](tasks/TASK-041.md) | 桌面显式启用负责人复审流程 | PASSED | P1 | High | TASK-027 | none |
 | [TASK-042](tasks/TASK-042.md) | 负责人决定与待处理胶囊的只读展示 | PASSED | P1 | High | TASK-027, TASK-041 | none |
-| [TASK-043](tasks/TASK-043.md) | 前置解除后的自动规划与激活（多项目、每项目一条线） | DRAFT | P1 | High | TASK-045, TASK-046 | none |
+| [TASK-043](tasks/TASK-043.md) | 前置解除后的自动规划与激活（多项目、每项目一条线） | DRAFT | P1 | High | TASK-045, TASK-046, TASK-075 | none |
 | [TASK-044](tasks/TASK-044.md) | 已通过任务的旧无人看守记录归档 | DRAFT | P2 | Medium | TASK-042 | none |
 | [TASK-045](tasks/TASK-045.md) | 修复胶囊自动续跑与执行器回退 | PASSED_WITH_NOTES | P1 | High | TASK-028 | none |
 | [TASK-046](tasks/TASK-046.md) | 拆分子任务模型与自动汇合 | PASSED_WITH_NOTES | P1 | High | TASK-045 | none |
@@ -78,6 +78,7 @@
 | [TASK-072](tasks/TASK-072.md) | 桌面设置 Cursor 停滞处理 | PASSED_WITH_NOTES | P1 | Medium | TASK-057 | none |
 | [TASK-073](tasks/TASK-073.md) | 固定负责人派活与验证脚本 | PASSED_WITH_NOTES | P1 | Medium | none | none |
 | [TASK-074](tasks/TASK-074.md) | macOS 回收进程组时把只剩僵尸的组当成已回收 | PASSED | P1 | Medium | none | none |
+| [TASK-075](tasks/TASK-075.md) | 无人看守下一项和草稿事实核对 | PASSED_WITH_NOTES | P1 | Medium | TASK-045, TASK-046 | none |
 
 ## 当前阶段
 
@@ -103,6 +104,7 @@
   - TASK-073 已带备注收口。固定脚本已用于隔离外复跑，后续派活和验证统一用它们。修改脚本先问主人。本轮联合定向 265/265、全量界面 387/387、全量核心 1535 通过 10 跳过，3 项失败均归 TASK-058。[073 复审记录](reviews/TASK-073/attempt-02.md)
   - TASK-074 已收口。macOS 进程组回收修复后，四个受保护用例满载各连续通过 10 次。全量核心 1542 通过、10 跳过、0 失败，界面 387/387。TASK-058 保留手动入口和单调时钟检查。[074 复审记录](reviews/TASK-074/attempt-01.md)
   - TASK-072 已带备注收口。核对 Cursor 停滞三档、失败回读和任务详情，核心 1544 通过、10 跳过，界面 396/396。浅色、深色和窄窗已看图，系统展开菜单留发布验收。[072 复审记录](reviews/TASK-072/attempt-03.md)
+  - TASK-075 已带备注收口。草稿沿用权威结构诊断，可选中文段落只提供准备提示。联合定向 89/89，核心 1555 通过、10 跳过，界面 396/396。TASK-043 后续沿用现有首轮胶囊校验和可派发名单。[075 复审记录](reviews/TASK-075/attempt-03.md)
 
 - 2026-11-03实际恢复推进：046 current13正常独立子执行/共享预算/安全隔离/独立汇合已接，F-15已修；029 current07正常CLI候选回退与网络快照保持。整体未完成，不标整Task PASSED。剩余范围和统一复审检查点见 implementation/2026-11-03-remaining-delivery.md；下一首要子correct/有界运行恢复，再按真实依赖推进043/026。
 
