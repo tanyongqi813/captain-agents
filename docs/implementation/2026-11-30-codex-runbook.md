@@ -65,7 +65,7 @@
 | 顺序 | 任务 | 说明 |
 |---|---|---|
 | 1 | TASK-072 桌面设置 Cursor 停滞处理 | 界面规范已更新 |
-| 2 | TASK-043 前置解除后的自动规划与激活 | 多项目同时跑、每项目一条线；授权只在桌面给；负责人可自动把草稿改成可派发（主人 2026-12-01 定，见任务说明） |
+| 2 | TASK-043 前置解除后的自动规划与激活（依次做 TASK-075、077、078、079） | 多项目同时跑、每项目一条线；授权只在桌面给；负责人可自动把草稿改成可派发（主人 2026-12-01 定，见任务说明） |
 | 3 | TASK-069 桌面无人看守授权页 | 等 043 |
 | 4 | TASK-066 派活起点可选、TASK-058 通道探测手动入口、TASK-068 Codex 额度显示 | 工作台正式启用前完成 |
 | 之后 | TASK-065 规划技能纳入仓库、TASK-051 单一权威记录 | 051 动手前先写 ADR-006，等主人确认 |
@@ -84,6 +84,7 @@
    - 通过：verdict 写 `PASSED_WITH_NOTES` 或 `PASSED`，`task_status` 一律写 `PASSED`，`next_action: none`；胶囊改成 `CLOSED`；任务说明和 TASK_LIST 写复审结论、`current_attempt: none`。
    - 要返工：verdict 写 `CHANGES_REQUESTED`，`task_status: READY_FOR_CORRECTION`；有 active finding 时 `next_action: correction`、下一轮胶囊 `revision_reason: changes_requested`；只是执行者停在半路（没有新问题）时用 `checkpoint_resume`。**任务说明和 TASK_LIST 的状态要写回 `READY`**，否则平台认为不可派发。
 6. **止损**：只有五类问题算阻塞（重复执行、丢改动、越权、规划半套可见、泄露凭据）；返工满 5 轮必须收口或拆分；对不上验收标准的发现另开任务。
+7. **复用现有校验**：准入和权限判断一律使用现有权威校验。规划侧复用 `assembleHandoff`、`taskProblems`、胶囊格式校验和 `dispatchable` 名单。中文草稿段落只提供准备提示。发现缺口就修现有入口，避免增加平行校验器。
 
 ## 硬性禁止
 
