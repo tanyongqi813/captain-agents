@@ -49,11 +49,14 @@ export function queueConsentActions(refresh: () => Promise<void>, deps = { read:
     },
     async record(args: unknown[]) {
       const v = args[0];
-      if (args.length !== 1 || !v || typeof v !== 'object' || Array.isArray(v)
-        || Object.keys(v).length !== 3 || Object.keys(v).some(k => !['confirmed', 'request', 'scope'].includes(k))
+      const names = v && typeof v === 'object' && !Array.isArray(v) ? Object.keys(v) : [];
+      if (args.length !== 1 || names.some(k => !['confirmed', 'request', 'scope', 'activation'].includes(k))
+        || !names.includes('confirmed') || !names.includes('request') || !names.includes('scope')
+        || names.length !== (names.includes('activation') ? 4 : 3)
         || (v as { confirmed?: unknown }).confirmed !== true) throw new Error('请明确确认队列项目、预算和停止条件。');
       const { request, scope } = v as { request: unknown; scope: unknown };
-      const result = await deps.record({ request, scope }); await refresh().catch(() => {}); return result;
+      const payload = names.includes('activation') ? { request, scope, activation: (v as { activation: unknown }).activation } : { request, scope };
+      const result = await deps.record(payload); await refresh().catch(() => {}); return result;
     },
     async revoke(args: unknown[]) {
       if (args.length !== 1) throw new Error('撤销队列同意需要一个编号。');
