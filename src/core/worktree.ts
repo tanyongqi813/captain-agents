@@ -10,13 +10,35 @@ import { updateJob } from './job.ts';
 import { killTree, samePath, shell, treeSpawn } from './platform.ts';
 
 export async function git(repo: string, args: string[], allowed = [0]): Promise<string> {
+  return runGit(repo, args, allowed, externalEnvironment());
+}
+function runGit(repo: string, args: string[], allowed: number[], env: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn('git', ['-c', 'core.hooksPath=/dev/null', '-C', repo, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...externalEnvironment(), GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } });
+    const child = spawn('git', ['-c', 'core.hooksPath=/dev/null', '-C', repo, ...args], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } });
     const out: Buffer[] = [], err: Buffer[] = [];
     child.stdout.on('data', b => out.push(b)); child.stderr.on('data', b => err.push(b));
     child.on('error', reject);
     child.on('close', code => allowed.includes(code!) ? resolve(Buffer.concat(out).toString('utf8')) : reject(new Error(`Git 操作失败：${Buffer.concat(err).toString('utf8').trim()}。请检查仓库路径、分支和副本状态后重试。`)));
   });
+}
+
+type PatchIndex = { root: string; sourceObjects: string };
+// 验收补丁只从项目对象库读取。索引、新写的对象、属性查找用的工作区都在临时目录。
+export function gitForAcceptedPatch(repo: string, args: string[], scratch?: PatchIndex): Promise<string> {
+  const env = externalEnvironment();
+  for (const key of Object.keys(env)) if (key.toUpperCase().startsWith('GIT_')) delete env[key];
+  env.GIT_ALLOW_PROTOCOL = '';
+  env.GIT_NO_LAZY_FETCH = '1';
+  env.GIT_NO_REPLACE_OBJECTS = '1';
+  if (scratch) {
+    env.GIT_INDEX_FILE = join(scratch.root, 'index');
+    env.GIT_OBJECT_DIRECTORY = join(scratch.root, 'objects');
+    // Git 允许用 C 风格引号把路径列表的分隔符包在路径内。
+    env.GIT_ALTERNATE_OBJECT_DIRECTORIES = '"' + scratch.sourceObjects.replace(/["\\]/g, '\\$&') + '"';
+    env.GIT_WORK_TREE = scratch.root;
+  }
+  return runGit(repo, ['-c', 'core.fsmonitor=false', '-c', 'core.splitIndex=false', '-c', 'core.sparseCheckout=false',
+    '-c', 'core.quotePath=true', '-c', 'apply.ignoreWhitespace=false', ...args], [0], env);
 }
 export async function addWorktree(job: Pick<Job, 'repo' | 'worktree' | 'branch' | 'base'>) {
   await mkdir(dirname(job.worktree), { recursive: true });
@@ -63,6 +85,10 @@ export async function setup(job: Pick<Job, 'worktree'> & { id?: string }, comman
 // --binary 让图片等二进制改动也能用 git apply 打回去；--full-index 让文本部分在别处做三方合并时也能准确找到原文件；
 // 前缀和颜色写死，不让本机 git 设置（diff.noprefix、color.ui=always 等）改掉补丁格式。
 const DIFF = ['diff', '--no-ext-diff', '--no-textconv', '--binary', '--full-index', '--no-color', '--src-prefix=a/', '--dst-prefix=b/'];
+export function diffAcceptedPatchTrees(repo: string, scratch: PatchIndex, before: string, after: string) {
+  return gitForAcceptedPatch(repo, [...DIFF, '--no-relative', '--no-renames', '--ignore-submodules=none', '--submodule=short',
+    before, after, '--'], scratch);
+}
 export async function diff(job: Pick<Job, 'worktree' | 'base'>) {
   let result = await git(job.worktree, [...DIFF, job.base, '--']);
   const files = (await git(job.worktree, ['ls-files', '--others', '--exclude-standard', '-z'])).split('\0').filter(Boolean);
