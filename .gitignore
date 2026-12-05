@@ -7,3 +7,6 @@ dist/
 test/e2e/artifacts/
 .claude/worktrees/
 output/playwright/
+/skills/architect-pm-handoff/config.local.toml
+/skills/**/__pycache__/
+/skills/**/*.pyc

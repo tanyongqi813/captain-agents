@@ -1,7 +1,7 @@
 # TASK-065 — 规划技能纳入仓库并与工作台契约同步
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P2`
 - difficulty: `Medium`
 - dependencies: `none`
@@ -30,6 +30,8 @@
 
 ## 依赖与排序
 P2，排在 P1 功能任务之后。
+
+2026-12-05 带备注收口。公共技能已纳入仓库工作区，两处本机技能入口已切换到同一份。42 个权威诊断码和拆分规则写入契约，6 个共用案例由工作台与 Python 一起核对。临时副本故意改偏一边规则时检测到差异。类型、全量核心、界面和 Python 均通过。私有配置仍留本机，提交按手册留给主人。[复审记录](../reviews/TASK-065/attempt-02.md)
 
 ## 主要接口
 - `skills/architect-pm-handoff/`（新）

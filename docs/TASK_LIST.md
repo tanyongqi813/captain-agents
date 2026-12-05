@@ -68,7 +68,7 @@
 | [TASK-062](tasks/TASK-062.md) | 自动负责人可选 Claude Code（核心和命令行） | PASSED_WITH_NOTES | P1 | High | TASK-061, TASK-067, TASK-052 | none |
 | [TASK-063](tasks/TASK-063.md) | 进程回收测试在全量并发下稳定通过 | PASSED_WITH_NOTES | P1 | Low | none | none |
 | [TASK-064](tasks/TASK-064.md) | 新项目规划必须通过工作台校验 | PASSED_WITH_NOTES | P1 | Low | none | none |
-| [TASK-065](tasks/TASK-065.md) | 规划技能纳入仓库并与工作台契约同步 | DRAFT | P2 | Medium | none | none |
+| [TASK-065](tasks/TASK-065.md) | 规划技能纳入仓库并与工作台契约同步 | PASSED_WITH_NOTES | P2 | Medium | none | none |
 | [TASK-066](tasks/TASK-066.md) | 按胶囊派活可以选派活起点 | PASSED | P2 | Medium | none | none |
 | [TASK-067](tasks/TASK-067.md) | Claude Code 选手登录、续接与设置页名单修正 | PASSED_WITH_NOTES | P1 | Medium | TASK-061 | none |
 | [TASK-068](tasks/TASK-068.md) | Codex 额度显示读到旧数据 | PASSED_WITH_NOTES | P2 | Medium | none | none |

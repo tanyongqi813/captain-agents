@@ -183,3 +183,27 @@ DeepSeek 官方开源的 DeepSeek Harness（`dsh`，[deepseek-ai/deepseek-harnes
 2. Cursor：等隔离漏洞修好再接入（2026-09-30 已修好并实测命令行，Cursor 改为可以接入）。
 3. 实测时负责人可以往真实配置里写（只动本设计列出的文件，写前备份到废纸篓，测完按验收结果保留或撤下）。
 4. 选手联网：先不做，选手继续断网。（2026-10-09 主人改为按项目开关，三档：关、白名单、全开，见 [design-network.md](design-network.md)。）
+
+## 10. 规划技能放进仓库（2026-12-05）
+
+`xagents connect` 只写第 4.2 节那些规矩文件（`~/.claude/rules/xagents.md`、`~/.codex/AGENTS.md` 里的标记段、`~/.cursor/rules/xagents.mdc`、`~/.dsh/AGENTS.md`）。它不创建、不链接、也不更新规划技能。
+
+规划技能的正文在仓库里：`skills/architect-pm-handoff/`。Codex 和 Claude Code 共用这一份，由负责人在本机把下面两处指到仓库目录：
+
+- `~/.codex/skills/architect-pm-handoff`
+- `~/.claude/skills/architect-pm-handoff`
+
+2026-11-30 时，Claude Code 那一处是指向 Codex 目录的链接。纳入仓库之后，两处都改指向仓库里的这一份。执行者不改家目录里的真实目录或链接。
+
+安装前先把真实的旧目录移到家目录下的备份夹，记下原有链接目标。然后用 `ln -s` 让上面两处指向仓库里技能目录的绝对路径，并核对两处解析到同一个 `SKILL.md`。恢复时只移除这次新建的链接，再把备份移回原路径，按原目标恢复已有链接。
+
+旧的 `config.local.toml` 留在备份目录，可以从仓库技能目录下同名的本机链接继续使用。恢复旧安装时一并移除这个本机链接。初次安装可以从 `config.example.toml` 建立本机配置。仓库 `.gitignore` 排除了 `skills/architect-pm-handoff/config.local.toml`、`skills/**/__pycache__/` 和 `skills/**/*.pyc`。没有本机配置时，自动提交和推送都关闭。
+
+两组对照测试都在仓库根目录跑，不联网、不打开窗口、不调用真实选手。工作台用 Node 24 和临时登记处：
+
+```bash
+XAGENTS_HOME=$(mktemp -d) node --test --test-timeout=180000 test/workbench-skill-contract.test.ts
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s skills/architect-pm-handoff/tests
+```
+
+共用夹具是 `skills/architect-pm-handoff/tests/fixtures/workbench/shared.json`。类型检查另跑 `npm run typecheck`。原有技能测试保持原样，共用夹具是加进去的。

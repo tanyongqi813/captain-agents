@@ -1,0 +1,13 @@
+{
+  "contractVersion": 1,
+  "cases": [
+    {"name": "ready_valid", "expectedDispatchable": ["TASK-002"], "expectedDiagnostics": []},
+    {"name": "passed_with_notes_dependency", "expectedDispatchable": ["TASK-002"], "expectedDiagnostics": []},
+    {"name": "ready_missing_capsule", "expectedDispatchable": [], "expectedDiagnostics": ["READY_CAPSULE_MISSING"]},
+    {"name": "status_conflict", "expectedDispatchable": [], "expectedDiagnostics": ["STATUS_MISMATCH"]},
+    {"name": "changes_requested_delta", "expectedRevisionReason": "changes_requested"},
+    {"name": "legacy_chinese_fields", "expectedSemanticEqual": true},
+    {"name": "suffix_filename", "expectedCanonicalPath": "docs/tasks/TASK-002.md"},
+    {"name": "mixed_microbatch_status", "expectedRefusal": "unknown or mixed status"}
+  ]
+}

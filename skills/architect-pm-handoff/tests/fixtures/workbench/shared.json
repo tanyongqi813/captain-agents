@@ -1,0 +1,114 @@
+{
+  "contractVersion": 1,
+  "compared": [
+    "dispatchable",
+    "diagnosticCodes"
+  ],
+  "messagesCompared": false,
+  "cases": [
+    {
+      "name": "ready_valid",
+      "authority": "shared",
+      "files": {
+        "docs/TASK_LIST.md": "| ID | 标题 | 状态 | 优先级 | 难度 | 前置任务 | 当前执行 |\n|---|---|---|---|---|---|---|\n| [TASK-002](tasks/TASK-002.md) | 样例 | READY | P1 | Medium | none | attempt-01 |\n",
+        "docs/tasks/TASK-002.md": "# TASK-002 — 样例\n\n- handoff_contract: `1`\n- status: `READY`\n- priority: `P1`\n- difficulty: `Medium`\n- dependencies: `none`\n- current_attempt: `01`\n## 业务结果\n办成一件可核对的事。\n## 非目标\n- 不改校验器\n## 架构设计\n沿用现有契约。\n## 兼容要求\n- 公开契约 1 不变\n## 验收标准\n- 诊断码与可派发名单符合夹具\n## 依赖与排序\n- 见元数据\n## 主要接口\n- `src/core/task-plan.ts` — `readHandoffReport`\n## 长期约束\n- 工作台是权威\n## 微批边界\n- expected_primary_files: `1`\n- exception_reason: `none`\n",
+        "docs/execution/TASK-002/attempt-01.md": "# Execution Capsule — TASK-002 / attempt-01\n\n- planning_source: `docs/tasks/TASK-002.md`\n- handoff_contract: `1`\n- task_id: `TASK-002`\n- attempt: `01`\n- revision_reason: `initial`\n- priority: `P1`\n- difficulty: `Medium`\n- required_planning_lookup: `none`\n- capsule_schema: `2`\n- dispatch_state: `READY`\n\n## 本轮唯一目标\n办成一件可核对的事。\n## 本轮验收切片\n- 一件可核对的事\n## 已确认事实（禁止重新推导）\n- 事实已写明\n## Active findings\n- none\n## 源码锚点（最多 5 个）\n1. `src/core/task-plan.ts` — `readHandoffReport`\n## 修改白名单\n- `src/core/task-plan.ts`\n- max_modified_files: `1`\n## 明确非目标\n- 不改校验器\n## 定向验证（最多 5 条）\n1. `node --test test/workbench-skill-contract.test.ts` — PASS\n## 禁止验证\n- 不跑全量\n## 已知基线失败\n- none confirmed\n## 单次执行预算\n- budget_mode: `prompt_soft`\n- soft_timebox_minutes: `20`\n- soft_call_limit: `8`\n- runner_limit_reference: `none`\n- max_correction_rounds: `1`\n- on_budget_stop: `return partial + checkpoint`\n## 停止条件\n- 要改权威校验\n## 精简 Implementation Report（固定格式）\n- outcome: `completed | partial | blocked`\n- handoff: `none | checkpoint`\n- stop_reason: `none`\n- workspace_branch: `workspace @ branch`\n- changed_files: `paths`\n- completed_scope: `scope`\n- remaining_gaps: `none`\n- anchors_touched: `symbols`\n- verification: `result`\n- active_findings: `none`\n- scope_or_baseline_notes: `notes`\n"
+      },
+      "expectedDispatchable": [
+        "TASK-002"
+      ],
+      "expectedCodes": []
+    },
+    {
+      "name": "passed_with_notes_dependency",
+      "authority": "shared",
+      "files": {
+        "docs/TASK_LIST.md": "| ID | 标题 | 状态 | 优先级 | 难度 | 前置任务 | 当前执行 |\n|---|---|---|---|---|---|---|\n| [TASK-001](tasks/TASK-001.md) | 前置 | PASSED_WITH_NOTES | P1 | Medium | none | none |\n| [TASK-002](tasks/TASK-002.md) | 样例 | READY | P1 | Medium | TASK-001 | attempt-01 |\n",
+        "docs/tasks/TASK-001.md": "# TASK-001 — 前置\n\n- handoff_contract: `1`\n- status: `PASSED_WITH_NOTES`\n- priority: `P1`\n- difficulty: `Medium`\n- dependencies: `none`\n- current_attempt: `none`\n## 业务结果\n办成一件可核对的事。\n## 非目标\n- 不改校验器\n## 架构设计\n沿用现有契约。\n## 兼容要求\n- 公开契约 1 不变\n## 验收标准\n- 诊断码与可派发名单符合夹具\n## 依赖与排序\n- 见元数据\n## 主要接口\n- `src/core/task-plan.ts` — `readHandoffReport`\n## 长期约束\n- 工作台是权威\n## 微批边界\n- expected_primary_files: `1`\n- exception_reason: `none`\n",
+        "docs/tasks/TASK-002.md": "# TASK-002 — 样例\n\n- handoff_contract: `1`\n- status: `READY`\n- priority: `P1`\n- difficulty: `Medium`\n- dependencies: `TASK-001[PASSED|PASSED_WITH_NOTES]`\n- current_attempt: `01`\n## 业务结果\n办成一件可核对的事。\n## 非目标\n- 不改校验器\n## 架构设计\n沿用现有契约。\n## 兼容要求\n- 公开契约 1 不变\n## 验收标准\n- 诊断码与可派发名单符合夹具\n## 依赖与排序\n- 见元数据\n## 主要接口\n- `src/core/task-plan.ts` — `readHandoffReport`\n## 长期约束\n- 工作台是权威\n## 微批边界\n- expected_primary_files: `1`\n- exception_reason: `none`\n",
+        "docs/execution/TASK-002/attempt-01.md": "# Execution Capsule — TASK-002 / attempt-01\n\n- planning_source: `docs/tasks/TASK-002.md`\n- handoff_contract: `1`\n- task_id: `TASK-002`\n- attempt: `01`\n- revision_reason: `initial`\n- priority: `P1`\n- difficulty: `Medium`\n- required_planning_lookup: `none`\n- capsule_schema: `2`\n- dispatch_state: `READY`\n\n## 本轮唯一目标\n办成一件可核对的事。\n## 本轮验收切片\n- 一件可核对的事\n## 已确认事实（禁止重新推导）\n- 事实已写明\n## Active findings\n- none\n## 源码锚点（最多 5 个）\n1. `src/core/task-plan.ts` — `readHandoffReport`\n## 修改白名单\n- `src/core/task-plan.ts`\n- max_modified_files: `1`\n## 明确非目标\n- 不改校验器\n## 定向验证（最多 5 条）\n1. `node --test test/workbench-skill-contract.test.ts` — PASS\n## 禁止验证\n- 不跑全量\n## 已知基线失败\n- none confirmed\n## 单次执行预算\n- budget_mode: `prompt_soft`\n- soft_timebox_minutes: `20`\n- soft_call_limit: `8`\n- runner_limit_reference: `none`\n- max_correction_rounds: `1`\n- on_budget_stop: `return partial + checkpoint`\n## 停止条件\n- 要改权威校验\n## 精简 Implementation Report（固定格式）\n- outcome: `completed | partial | blocked`\n- handoff: `none | checkpoint`\n- stop_reason: `none`\n- workspace_branch: `workspace @ branch`\n- changed_files: `paths`\n- completed_scope: `scope`\n- remaining_gaps: `none`\n- anchors_touched: `symbols`\n- verification: `result`\n- active_findings: `none`\n- scope_or_baseline_notes: `notes`\n"
+      },
+      "expectedDispatchable": [
+        "TASK-002"
+      ],
+      "expectedCodes": []
+    },
+    {
+      "name": "ready_missing_capsule",
+      "authority": "shared",
+      "files": {
+        "docs/TASK_LIST.md": "| ID | 标题 | 状态 | 优先级 | 难度 | 前置任务 | 当前执行 |\n|---|---|---|---|---|---|---|\n| [TASK-002](tasks/TASK-002.md) | 样例 | READY | P1 | Medium | none | attempt-01 |\n",
+        "docs/tasks/TASK-002.md": "# TASK-002 — 样例\n\n- handoff_contract: `1`\n- status: `READY`\n- priority: `P1`\n- difficulty: `Medium`\n- dependencies: `none`\n- current_attempt: `01`\n## 业务结果\n办成一件可核对的事。\n## 非目标\n- 不改校验器\n## 架构设计\n沿用现有契约。\n## 兼容要求\n- 公开契约 1 不变\n## 验收标准\n- 诊断码与可派发名单符合夹具\n## 依赖与排序\n- 见元数据\n## 主要接口\n- `src/core/task-plan.ts` — `readHandoffReport`\n## 长期约束\n- 工作台是权威\n## 微批边界\n- expected_primary_files: `1`\n- exception_reason: `none`\n"
+      },
+      "expectedDispatchable": [],
+      "expectedCodes": [
+        "READY_CAPSULE_MISSING"
+      ]
+    },
+    {
+      "name": "status_mismatch",
+      "authority": "shared",
+      "files": {
+        "docs/TASK_LIST.md": "| ID | 标题 | 状态 | 优先级 | 难度 | 前置任务 | 当前执行 |\n|---|---|---|---|---|---|---|\n| [TASK-002](tasks/TASK-002.md) | 样例 | DRAFT | P1 | Medium | none | attempt-01 |\n",
+        "docs/tasks/TASK-002.md": "# TASK-002 — 样例\n\n- handoff_contract: `1`\n- status: `READY`\n- priority: `P1`\n- difficulty: `Medium`\n- dependencies: `none`\n- current_attempt: `01`\n## 业务结果\n办成一件可核对的事。\n## 非目标\n- 不改校验器\n## 架构设计\n沿用现有契约。\n## 兼容要求\n- 公开契约 1 不变\n## 验收标准\n- 诊断码与可派发名单符合夹具\n## 依赖与排序\n- 见元数据\n## 主要接口\n- `src/core/task-plan.ts` — `readHandoffReport`\n## 长期约束\n- 工作台是权威\n## 微批边界\n- expected_primary_files: `1`\n- exception_reason: `none`\n",
+        "docs/execution/TASK-002/attempt-01.md": "# Execution Capsule — TASK-002 / attempt-01\n\n- planning_source: `docs/tasks/TASK-002.md`\n- handoff_contract: `1`\n- task_id: `TASK-002`\n- attempt: `01`\n- revision_reason: `initial`\n- priority: `P1`\n- difficulty: `Medium`\n- required_planning_lookup: `none`\n- capsule_schema: `2`\n- dispatch_state: `READY`\n\n## 本轮唯一目标\n办成一件可核对的事。\n## 本轮验收切片\n- 一件可核对的事\n## 已确认事实（禁止重新推导）\n- 事实已写明\n## Active findings\n- none\n## 源码锚点（最多 5 个）\n1. `src/core/task-plan.ts` — `readHandoffReport`\n## 修改白名单\n- `src/core/task-plan.ts`\n- max_modified_files: `1`\n## 明确非目标\n- 不改校验器\n## 定向验证（最多 5 条）\n1. `node --test test/workbench-skill-contract.test.ts` — PASS\n## 禁止验证\n- 不跑全量\n## 已知基线失败\n- none confirmed\n## 单次执行预算\n- budget_mode: `prompt_soft`\n- soft_timebox_minutes: `20`\n- soft_call_limit: `8`\n- runner_limit_reference: `none`\n- max_correction_rounds: `1`\n- on_budget_stop: `return partial + checkpoint`\n## 停止条件\n- 要改权威校验\n## 精简 Implementation Report（固定格式）\n- outcome: `completed | partial | blocked`\n- handoff: `none | checkpoint`\n- stop_reason: `none`\n- workspace_branch: `workspace @ branch`\n- changed_files: `paths`\n- completed_scope: `scope`\n- remaining_gaps: `none`\n- anchors_touched: `symbols`\n- verification: `result`\n- active_findings: `none`\n- scope_or_baseline_notes: `notes`\n"
+      },
+      "expectedDispatchable": [],
+      "expectedCodes": [
+        "STATUS_MISMATCH"
+      ]
+    },
+    {
+      "name": "attempt_mismatch",
+      "authority": "shared",
+      "files": {
+        "docs/TASK_LIST.md": "| ID | 标题 | 状态 | 优先级 | 难度 | 前置任务 | 当前执行 |\n|---|---|---|---|---|---|---|\n| [TASK-002](tasks/TASK-002.md) | 样例 | READY | P1 | Medium | none | attempt-02 |\n",
+        "docs/tasks/TASK-002.md": "# TASK-002 — 样例\n\n- handoff_contract: `1`\n- status: `READY`\n- priority: `P1`\n- difficulty: `Medium`\n- dependencies: `none`\n- current_attempt: `01`\n## 业务结果\n办成一件可核对的事。\n## 非目标\n- 不改校验器\n## 架构设计\n沿用现有契约。\n## 兼容要求\n- 公开契约 1 不变\n## 验收标准\n- 诊断码与可派发名单符合夹具\n## 依赖与排序\n- 见元数据\n## 主要接口\n- `src/core/task-plan.ts` — `readHandoffReport`\n## 长期约束\n- 工作台是权威\n## 微批边界\n- expected_primary_files: `1`\n- exception_reason: `none`\n",
+        "docs/execution/TASK-002/attempt-01.md": "# Execution Capsule — TASK-002 / attempt-01\n\n- planning_source: `docs/tasks/TASK-002.md`\n- handoff_contract: `1`\n- task_id: `TASK-002`\n- attempt: `01`\n- revision_reason: `initial`\n- priority: `P1`\n- difficulty: `Medium`\n- required_planning_lookup: `none`\n- capsule_schema: `2`\n- dispatch_state: `READY`\n\n## 本轮唯一目标\n办成一件可核对的事。\n## 本轮验收切片\n- 一件可核对的事\n## 已确认事实（禁止重新推导）\n- 事实已写明\n## Active findings\n- none\n## 源码锚点（最多 5 个）\n1. `src/core/task-plan.ts` — `readHandoffReport`\n## 修改白名单\n- `src/core/task-plan.ts`\n- max_modified_files: `1`\n## 明确非目标\n- 不改校验器\n## 定向验证（最多 5 条）\n1. `node --test test/workbench-skill-contract.test.ts` — PASS\n## 禁止验证\n- 不跑全量\n## 已知基线失败\n- none confirmed\n## 单次执行预算\n- budget_mode: `prompt_soft`\n- soft_timebox_minutes: `20`\n- soft_call_limit: `8`\n- runner_limit_reference: `none`\n- max_correction_rounds: `1`\n- on_budget_stop: `return partial + checkpoint`\n## 停止条件\n- 要改权威校验\n## 精简 Implementation Report（固定格式）\n- outcome: `completed | partial | blocked`\n- handoff: `none | checkpoint`\n- stop_reason: `none`\n- workspace_branch: `workspace @ branch`\n- changed_files: `paths`\n- completed_scope: `scope`\n- remaining_gaps: `none`\n- anchors_touched: `symbols`\n- verification: `result`\n- active_findings: `none`\n- scope_or_baseline_notes: `notes`\n"
+      },
+      "expectedDispatchable": [],
+      "expectedCodes": [
+        "ATTEMPT_MISMATCH"
+      ]
+    },
+    {
+      "name": "dependency_missing",
+      "authority": "shared",
+      "files": {
+        "docs/TASK_LIST.md": "| ID | 标题 | 状态 | 优先级 | 难度 | 前置任务 | 当前执行 |\n|---|---|---|---|---|---|---|\n| [TASK-002](tasks/TASK-002.md) | 样例 | READY | P1 | Medium | none | attempt-01 |\n",
+        "docs/tasks/TASK-002.md": "# TASK-002 — 样例\n\n- handoff_contract: `1`\n- status: `READY`\n- priority: `P1`\n- difficulty: `Medium`\n- dependencies: `TASK-009[PASSED]`\n- current_attempt: `01`\n## 业务结果\n办成一件可核对的事。\n## 非目标\n- 不改校验器\n## 架构设计\n沿用现有契约。\n## 兼容要求\n- 公开契约 1 不变\n## 验收标准\n- 诊断码与可派发名单符合夹具\n## 依赖与排序\n- 见元数据\n## 主要接口\n- `src/core/task-plan.ts` — `readHandoffReport`\n## 长期约束\n- 工作台是权威\n## 微批边界\n- expected_primary_files: `1`\n- exception_reason: `none`\n",
+        "docs/execution/TASK-002/attempt-01.md": "# Execution Capsule — TASK-002 / attempt-01\n\n- planning_source: `docs/tasks/TASK-002.md`\n- handoff_contract: `1`\n- task_id: `TASK-002`\n- attempt: `01`\n- revision_reason: `initial`\n- priority: `P1`\n- difficulty: `Medium`\n- required_planning_lookup: `none`\n- capsule_schema: `2`\n- dispatch_state: `READY`\n\n## 本轮唯一目标\n办成一件可核对的事。\n## 本轮验收切片\n- 一件可核对的事\n## 已确认事实（禁止重新推导）\n- 事实已写明\n## Active findings\n- none\n## 源码锚点（最多 5 个）\n1. `src/core/task-plan.ts` — `readHandoffReport`\n## 修改白名单\n- `src/core/task-plan.ts`\n- max_modified_files: `1`\n## 明确非目标\n- 不改校验器\n## 定向验证（最多 5 条）\n1. `node --test test/workbench-skill-contract.test.ts` — PASS\n## 禁止验证\n- 不跑全量\n## 已知基线失败\n- none confirmed\n## 单次执行预算\n- budget_mode: `prompt_soft`\n- soft_timebox_minutes: `20`\n- soft_call_limit: `8`\n- runner_limit_reference: `none`\n- max_correction_rounds: `1`\n- on_budget_stop: `return partial + checkpoint`\n## 停止条件\n- 要改权威校验\n## 精简 Implementation Report（固定格式）\n- outcome: `completed | partial | blocked`\n- handoff: `none | checkpoint`\n- stop_reason: `none`\n- workspace_branch: `workspace @ branch`\n- changed_files: `paths`\n- completed_scope: `scope`\n- remaining_gaps: `none`\n- anchors_touched: `symbols`\n- verification: `result`\n- active_findings: `none`\n- scope_or_baseline_notes: `notes`\n"
+      },
+      "expectedDispatchable": [],
+      "expectedCodes": [
+        "DEPENDENCY_MISSING"
+      ]
+    },
+    {
+      "name": "spec_id_mismatch",
+      "authority": "workbench",
+      "files": {
+        "docs/TASK_LIST.md": "| ID | 标题 | 状态 | 优先级 | 难度 | 前置任务 | 当前执行 |\n|---|---|---|---|---|---|---|\n| [TASK-002](tasks/TASK-002.md) | 样例 | READY | P1 | Medium | none | attempt-01 |\n",
+        "docs/tasks/TASK-002.md": "# TASK-009 — 样例\n\n- handoff_contract: `1`\n- status: `READY`\n- priority: `P1`\n- difficulty: `Medium`\n- dependencies: `none`\n- current_attempt: `01`\n## 业务结果\n办成一件可核对的事。\n## 非目标\n- 不改校验器\n## 架构设计\n沿用现有契约。\n## 兼容要求\n- 公开契约 1 不变\n## 验收标准\n- 诊断码与可派发名单符合夹具\n## 依赖与排序\n- 见元数据\n## 主要接口\n- `src/core/task-plan.ts` — `readHandoffReport`\n## 长期约束\n- 工作台是权威\n## 微批边界\n- expected_primary_files: `1`\n- exception_reason: `none`\n",
+        "docs/execution/TASK-002/attempt-01.md": "# Execution Capsule — TASK-002 / attempt-01\n\n- planning_source: `docs/tasks/TASK-002.md`\n- handoff_contract: `1`\n- task_id: `TASK-002`\n- attempt: `01`\n- revision_reason: `initial`\n- priority: `P1`\n- difficulty: `Medium`\n- required_planning_lookup: `none`\n- capsule_schema: `2`\n- dispatch_state: `READY`\n\n## 本轮唯一目标\n办成一件可核对的事。\n## 本轮验收切片\n- 一件可核对的事\n## 已确认事实（禁止重新推导）\n- 事实已写明\n## Active findings\n- none\n## 源码锚点（最多 5 个）\n1. `src/core/task-plan.ts` — `readHandoffReport`\n## 修改白名单\n- `src/core/task-plan.ts`\n- max_modified_files: `1`\n## 明确非目标\n- 不改校验器\n## 定向验证（最多 5 条）\n1. `node --test test/workbench-skill-contract.test.ts` — PASS\n## 禁止验证\n- 不跑全量\n## 已知基线失败\n- none confirmed\n## 单次执行预算\n- budget_mode: `prompt_soft`\n- soft_timebox_minutes: `20`\n- soft_call_limit: `8`\n- runner_limit_reference: `none`\n- max_correction_rounds: `1`\n- on_budget_stop: `return partial + checkpoint`\n## 停止条件\n- 要改权威校验\n## 精简 Implementation Report（固定格式）\n- outcome: `completed | partial | blocked`\n- handoff: `none | checkpoint`\n- stop_reason: `none`\n- workspace_branch: `workspace @ branch`\n- changed_files: `paths`\n- completed_scope: `scope`\n- remaining_gaps: `none`\n- anchors_touched: `symbols`\n- verification: `result`\n- active_findings: `none`\n- scope_or_baseline_notes: `notes`\n"
+      },
+      "expectedDispatchable": [],
+      "expectedCodes": [
+        "SPEC_ID_MISMATCH"
+      ]
+    },
+    {
+      "name": "split_relation_invalid",
+      "authority": "workbench",
+      "files": {
+        "docs/TASK_LIST.md": "| ID | 标题 | 状态 | 优先级 | 难度 | 前置任务 | 当前执行 |\n|---|---|---|---|---|---|---|\n| [TASK-002](tasks/TASK-002.md) | 样例 | READY | P1 | Medium | none | attempt-01 |\n",
+        "docs/tasks/TASK-002.md": "# TASK-002 — 样例\n\n- handoff_contract: `1`\n- status: `READY`\n- priority: `P1`\n- difficulty: `Medium`\n- dependencies: `none`\n- current_attempt: `01`\n- split_relation: `not-json`\n## 业务结果\n办成一件可核对的事。\n## 非目标\n- 不改校验器\n## 架构设计\n沿用现有契约。\n## 兼容要求\n- 公开契约 1 不变\n## 验收标准\n- 诊断码与可派发名单符合夹具\n## 依赖与排序\n- 见元数据\n## 主要接口\n- `src/core/task-plan.ts` — `readHandoffReport`\n## 长期约束\n- 工作台是权威\n## 微批边界\n- expected_primary_files: `1`\n- exception_reason: `none`\n",
+        "docs/execution/TASK-002/attempt-01.md": "# Execution Capsule — TASK-002 / attempt-01\n\n- planning_source: `docs/tasks/TASK-002.md`\n- handoff_contract: `1`\n- task_id: `TASK-002`\n- attempt: `01`\n- revision_reason: `initial`\n- priority: `P1`\n- difficulty: `Medium`\n- required_planning_lookup: `none`\n- capsule_schema: `2`\n- dispatch_state: `READY`\n\n## 本轮唯一目标\n办成一件可核对的事。\n## 本轮验收切片\n- 一件可核对的事\n## 已确认事实（禁止重新推导）\n- 事实已写明\n## Active findings\n- none\n## 源码锚点（最多 5 个）\n1. `src/core/task-plan.ts` — `readHandoffReport`\n## 修改白名单\n- `src/core/task-plan.ts`\n- max_modified_files: `1`\n## 明确非目标\n- 不改校验器\n## 定向验证（最多 5 条）\n1. `node --test test/workbench-skill-contract.test.ts` — PASS\n## 禁止验证\n- 不跑全量\n## 已知基线失败\n- none confirmed\n## 单次执行预算\n- budget_mode: `prompt_soft`\n- soft_timebox_minutes: `20`\n- soft_call_limit: `8`\n- runner_limit_reference: `none`\n- max_correction_rounds: `1`\n- on_budget_stop: `return partial + checkpoint`\n## 停止条件\n- 要改权威校验\n## 精简 Implementation Report（固定格式）\n- outcome: `completed | partial | blocked`\n- handoff: `none | checkpoint`\n- stop_reason: `none`\n- workspace_branch: `workspace @ branch`\n- changed_files: `paths`\n- completed_scope: `scope`\n- remaining_gaps: `none`\n- anchors_touched: `symbols`\n- verification: `result`\n- active_findings: `none`\n- scope_or_baseline_notes: `notes`\n"
+      },
+      "expectedDispatchable": [],
+      "expectedCodes": [
+        "SPLIT_RELATION_INVALID"
+      ]
+    }
+  ]
+}
