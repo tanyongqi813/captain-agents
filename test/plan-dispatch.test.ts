@@ -505,3 +505,79 @@ test('规划快照拒绝：篡改、符号链接、跨项目与不同 base 都�
   await assert.rejects(dispatch(prompt, { ...options, base: next }, noop), /绑定的起点和这次派发选的起点不一致/);
   assert.equal((await listJobs()).length, 0, '全部拒绝都发生在注册任务之前');
 });
+
+async function snapshotNames(home: string): Promise<string[]> {
+  return (await readdir(join(home, 'planning-snapshots')).catch(() => [])).filter(name => name.endsWith('.json'));
+}
+
+// 登记目录里没有任务、批号，也没有规划快照和副本。仓库没有单独的派发计数器，零派发只看这些目录。
+async function nothingDispatched(home: string, repo: string, started: number) {
+  assert.equal(started, 0);
+  assert.equal((await listJobs()).length, 0);
+  assert.deepEqual((await readdir(join(home, 'jobs'))).filter(name => !name.startsWith('.')), []);
+  assert.deepEqual((await readdir(join(home, 'batches'))).filter(name => !name.startsWith('.')), []);
+  assert.deepEqual(await snapshotNames(home), []);
+  assert.deepEqual(await readdir(join(repo, '.claude/worktrees')).catch(() => []), []);
+}
+
+test('指定分支时，快照、锚点检查和副本都落在该分支的同一个完整提交', async t => {
+  const capsule = capsuleText('TASK-001', { anchors: '1. `src/only-on-branch.ts` — 只在这条分支上。' });
+  const c = await plannedProject(t, {
+    'docs/TASK_LIST.md': listTable([row('TASK-001', '换起点', 'READY', 'none', '01')]),
+    'docs/tasks/TASK-001.md': specText({ attempt: '01' }),
+    'docs/execution/TASK-001/attempt-01.md': capsule,
+  }, 'branch-base');
+  const main = await c.git(['rev-parse', 'main']);
+  await c.git(['checkout', '-b', 'feature']);
+  await mkdir(join(c.repo, 'src'), { recursive: true });
+  await writeFile(join(c.repo, 'src/only-on-branch.ts'), 'export const only = 1;\n');
+  await c.git(['add', 'src/only-on-branch.ts']);
+  await c.git(['commit', '-m', 'branch only']);
+  const feature = await c.git(['rev-parse', 'HEAD']);
+  await c.git(['checkout', 'main']);
+  assert.notEqual(feature, main);
+  let started = 0;
+  const start = async () => { started += 1; };
+  await assert.rejects(planDispatch({ project: 'branch-base', taskId: 'TASK-001', who: ['codex:high'] }, start), /源码锚点/);
+  await assert.rejects(planDispatch({ project: 'branch-base', taskId: 'TASK-001', who: ['codex:high'], base: 'main' }, start), /源码锚点/);
+  assert.equal((await listJobs()).length, 0);
+  assert.equal(started, 0);
+  const jobs = await planDispatch({ project: 'branch-base', taskId: 'TASK-001', who: ['codex:high'], base: 'feature' }, start);
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].base, feature);
+  assert.equal(await c.git(['-C', jobs[0].worktree, 'rev-parse', 'HEAD']), feature);
+  assert.equal(await readFile(join(jobs[0].worktree, 'src/only-on-branch.ts'), 'utf8'), 'export const only = 1;\n');
+  const records = await Promise.all((await snapshotNames(c.home)).map(async name => JSON.parse(await readFile(join(c.home, 'planning-snapshots', name), 'utf8')) as { base: string }));
+  assert.ok(records.some(record => record.base === feature));
+  const again = await planDispatch({ project: 'branch-base', taskId: 'TASK-001', who: ['codex:high'], base: feature }, start);
+  assert.equal(again[0].base, feature);
+  assert.equal(started, 2);
+});
+
+test('空起点、缺失引用和非提交对象在快照、登记、开副本和启动前拒绝', async t => {
+  const c = await plannedProject(t, {
+    'docs/TASK_LIST.md': listTable([row('TASK-001', '坏起点', 'READY', 'none', '01')]),
+    'docs/tasks/TASK-001.md': specText({ attempt: '01' }),
+    'docs/execution/TASK-001/attempt-01.md': capsuleText('TASK-001'),
+    'src/core/anchor.ts': 'export const anchor = 1;\n',
+  }, 'bad-base');
+  let started = 0;
+  const start = async () => { started += 1; };
+  const input = { project: 'bad-base', taskId: 'TASK-001', who: ['codex:high'] };
+  await assert.rejects(planDispatch({ ...input, base: '' }, start), /起点不能是空的/);
+  await nothingDispatched(c.home, c.repo, started);
+  await assert.rejects(planDispatch({ ...input, base: '   ' }, start), /起点不能是空的/);
+  await nothingDispatched(c.home, c.repo, started);
+  await assert.rejects(planDispatch({ ...input, base: 'no-such-branch' }, start), /找不到起点「no-such-branch」/);
+  await nothingDispatched(c.home, c.repo, started);
+  const blob = await c.git(['hash-object', '-w', '--', 'src/core/anchor.ts']);
+  await assert.rejects(planDispatch({ ...input, base: blob }, start), /起点「[0-9a-f]{40}」不是提交/);
+  await nothingDispatched(c.home, c.repo, started);
+  const tree = await c.git(['rev-parse', 'HEAD^{tree}']);
+  await assert.rejects(planDispatch({ ...input, base: tree }, start), /起点「[0-9a-f]{40}」不是提交/);
+  await nothingDispatched(c.home, c.repo, started);
+  const main = await c.git(['rev-parse', 'main']);
+  const jobs = await planDispatch(input, start);
+  assert.equal(jobs[0].base, main);
+  assert.equal(started, 1);
+});

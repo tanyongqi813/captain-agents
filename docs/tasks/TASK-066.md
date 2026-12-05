@@ -1,7 +1,7 @@
 # TASK-066 — 按胶囊派活可以选派活起点
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED`
 - priority: `P2`
 - difficulty: `Medium`
 - dependencies: `none`
@@ -27,6 +27,8 @@
 
 ## 依赖与排序
 P2。2026-11-30 发现：本项目在 `codex/custom-requirements` 分支开发，`main` 落后 43 个提交，按胶囊派活会拿到旧代码。工作台落地、开始用 xagents 派活之前要完成。
+
+2026-12-04 收口。命令行通过 `--base` 指定分支或提交，省略时 CLI 和桌面仍用 `main`。类型、核心、界面、构建、本机窗口冒烟均通过。[复审记录](../reviews/TASK-066/attempt-01.md)
 
 ## 主要接口
 - `src/core/plan-dispatch.ts`

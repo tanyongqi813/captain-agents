@@ -63,8 +63,8 @@ const help = () => `派活工作台：登记、派发和收集本机助手的任
     预览把旧规划迁到契约 1。不加 --apply 只预览；只有语义对得上才写入
   xagents plan verify <项目名>
     核对任务、执行说明和审查记录的交叉引用，只打印机器诊断，不改文件。有错误时退出码是 2
-  xagents plan dispatch <项目> <任务号> --who 选手:强度[:fast] [--who …] [--ro] [--extra "补充说明"]
-    按当前执行胶囊派活，成功后打印任务号，接着用 xagents wait 或 xagents collect
+  xagents plan dispatch <项目> <任务号> --who 选手:强度[:fast] [--who …] [--ro] [--extra "补充说明"] [--base <分支或提交>]
+    按当前执行胶囊派活。--base 缺省是 main。成功后打印任务号，接着用 xagents wait 或 xagents collect
   xagents project check <名字> [--quick] [--json]
     接入体检：看仓库、有没有没提交的改动、副本目录、疑似密钥文件、验收命令；不加 --quick 还会在临时副本里装依赖、跑一遍验收（比较久）。有不行的项退出码为 1
   xagents quota [--json]
@@ -328,19 +328,21 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     if (cmd === 'plan') {
       const sub = rest[0];
       if (sub === 'dispatch') {
-        const usage = '用法：xagents plan dispatch <项目> <任务号> --who 选手:强度[:fast] [--who …] [--ro] [--extra "补充说明"]';
-        const parsed = parse(rest.slice(1), ['who', 'extra'], ['ro'], ['who']);
+        const usage = '用法：xagents plan dispatch <项目> <任务号> --who 选手:强度[:fast] [--who …] [--ro] [--extra "补充说明"] [--base <分支或提交>]';
+        const parsed = parse(rest.slice(1), ['who', 'extra', 'base'], ['ro'], ['who']);
         const project = parsed.positional[0];
         const taskId = parsed.positional[1];
         const who = parsed.options.who ?? [];
-        // 只检查命令行形状。状态、依赖、胶囊和选手策略仍由 planDispatch 判定。
+        // 只检查命令行形状。起点、状态、依赖、胶囊和选手策略仍由 planDispatch 判定。
         if (!project || !taskId || parsed.positional.length !== 2 || who.length === 0 || !/^TASK-\d{1,6}$/.test(taskId)) throw new Error(usage);
         const { planDispatch } = await import('../core/plan-dispatch.ts');
         const extra = parsed.one('extra');
+        const base = parsed.one('base');
         const jobs = await planDispatch({
           project, taskId, who,
           ...(parsed.switches.has('ro') ? { ro: true } : {}),
           ...(extra !== undefined ? { extra } : {}),
+          ...(base !== undefined ? { base } : {}),
         });
         console.log(table(['任务号', '选手', '副本位置'], jobs.map(j => [j.id, j.who, j.worktree])));
         console.log(`批号：${jobs[0].batch}\n用 xagents status 或 xagents wait ${jobs[0].batch} 查看进度。`);

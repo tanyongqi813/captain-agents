@@ -24,6 +24,8 @@ function cap(text: string, max: number): string {
 export type PlanDispatchInput = {
   project: string; taskId: string; who: string[]; ro?: boolean;
   autopilot?: { run: string; token: string }; extra?: string;
+  // 缺省 main。调用方只给分支名或提交号，这里解析一次后固定成完整哈希。
+  base?: string;
 };
 
 // 发给选手的任务正文就是当前 Execution Capsule 的原文（TASK-025）：不再从 Task Spec 摘要拼装，
@@ -65,6 +67,31 @@ function planningTransaction(capsule: Pick<DispatchCapsule, 'taskId' | 'attempt'
 // 纠偏回退只逐项豁免这两份平台状态和当前 Capsule；其他脏文件照旧拒绝。
 export const PLANNING_STATE_FILES = ['docs/.planning-transaction.json', 'docs/.lock/owner.json'] as const;
 
+// 和规划快照接受的提交号同一条：40 位，或 SHA-256 的 64 位。解析结果对不上就不写快照。
+const COMMIT = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+
+// 缺省才是 main。空字符串和纯空白都是空起点，不拿去问 Git，也不改成 main。
+function selectedBase(value: unknown): string {
+  if (value === undefined) return 'main';
+  if (typeof value !== 'string' || value.trim() === '') throw new Error('起点不能是空的，请指定分支或提交。');
+  return value.trim();
+}
+
+// 只问一次 `rev-parse --verify --end-of-options <起点>^{commit}`，把所选分支或提交收成完整哈希。
+// 缺失引用、blob、tree 以及其他剥不到提交的对象都在这里拒绝，后面的快照和 dispatch 只拿这串哈希。
+async function pinnedCommit(repo: string, selected: string): Promise<string> {
+  let hash = '';
+  try {
+    hash = (await git(repo, ['rev-parse', '--verify', '--end-of-options', `${selected}^{commit}`])).trim();
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : '';
+    if (/expected commit type/i.test(detail)) throw new Error(`起点「${selected}」不是提交，请改用分支名或提交号。`);
+    throw new Error(`找不到起点「${selected}」。请确认分支或提交还在。`);
+  }
+  if (!COMMIT.test(hash)) throw new Error(`起点「${selected}」不是提交，请改用分支名或提交号。`);
+  return hash;
+}
+
 // 给一份已经核对过的执行说明做内容寻址快照。base 必须是调用方已经固定的完整提交号，这里不再重读分支。
 export async function preparePlanningSnapshot(repo: string, base: string, capsule: DispatchCapsule): Promise<{ digest: string; transaction: string }> {
   if (capsuleFingerprint(capsule.text) !== capsule.fingerprint) throw new Error('执行说明指纹和原文对不上，未生成规划快照。');
@@ -83,7 +110,7 @@ export async function planDispatch(input: PlanDispatchInput, start: typeof launc
   if (input.who.length > 12 || input.who.some(choice => typeof choice !== 'string' || choice.length > 100)) throw new Error('选手选择不合法，请重新选择。');
   const { project, task, capsule } = await readyTask(projectName, input.taskId);
   // 先解析成完整提交号并固定下来。后面的快照和 dispatch 都用这一串，不再重读会变的分支名。
-  const base = (await git(project.repo, ['rev-parse', '--verify', '--end-of-options', 'main^{commit}'])).trim();
+  const base = await pinnedCommit(project.repo, selectedBase(input.base));
   const { digest, transaction } = await preparePlanningSnapshot(project.repo, base, capsule);
   // 快照落盘后再做一次权威重读。状态或执行说明已变就由原校验拒绝；指纹或锚点变化则交给 dispatch 拒绝。
   const current = await readyTask(projectName, input.taskId);

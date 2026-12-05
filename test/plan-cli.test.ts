@@ -26,9 +26,9 @@ function specText(fields: { status?: string; deps?: string; attempt?: string; go
     ...TASK_SECTIONS.flatMap(name => [`## ${name}`, '', ...(body[name] ?? ['见长期规划。']), ''])].join('\n');
 }
 
-function capsuleText(id: string): string {
+function capsuleText(id: string, anchors = '1. `src/core/anchor.ts` — 只改这一处。'): string {
   const body = (name: string) => name === '本轮唯一目标' ? `本轮只做胶囊说的事：CAPSULE-ONLY-${id}。`
-    : name.startsWith('源码锚点') ? '1. `src/core/anchor.ts` — 只改这一处。'
+    : name.startsWith('源码锚点') ? anchors
       : '见长期规划。';
   return [`# Execution Capsule — ${id} / attempt-01`, '',
     '- handoff_contract: `1`', '- capsule_schema: `2`', '- dispatch_state: `READY`',
@@ -61,6 +61,7 @@ test('帮助和指挥手册写明终端里用 plan dispatch', async t => {
   const help = await c.cli(['--help']);
   assert.equal(help.code, 0, help.stderr);
   assert.match(help.stdout, /xagents plan dispatch <项目> <任务号> --who 选手:强度\[:fast\]/);
+  assert.match(help.stdout, /\[--base <分支或提交>\]/);
   const manual = await readFile(join(root, 'guide/commander.md'), 'utf8');
   assert.match(manual, /从任务规划视图派发[\s\S]*终端里用 `xagents plan dispatch`/);
 });
@@ -151,4 +152,41 @@ test('缺选手、任务号格式不对、参数多余时打印用法并以非�
     assert.match(result.stderr, /用法/, JSON.stringify(args));
   }
   await noJobs(c.home);
+});
+
+test('plan dispatch 的 --base 原样转给核心，派到指定分支的提交', async t => {
+  const c = await planned(t, {
+    'docs/TASK_LIST.md': listTable([row('TASK-001', '换起点', 'READY', 'none', '01')]),
+    'docs/tasks/TASK-001.md': specText({ attempt: '01' }),
+    'docs/execution/TASK-001/attempt-01.md': capsuleText('TASK-001', '1. `src/only-on-branch.ts` — 只在这条分支上。'),
+  });
+  const main = await c.git(['rev-parse', 'main']);
+  await c.git(['checkout', '-b', 'feature']);
+  await mkdir(join(c.repo, 'src'), { recursive: true });
+  await writeFile(join(c.repo, 'src/only-on-branch.ts'), 'export const only = 1;\n');
+  await c.git(['add', 'src/only-on-branch.ts']);
+  await c.git(['commit', '-m', 'branch only']);
+  const feature = await c.git(['rev-parse', 'HEAD']);
+  await c.git(['checkout', 'main']);
+  assert.notEqual(feature, main);
+  const blank = await c.cli(['plan', 'dispatch', '测试', 'TASK-001', '--who', 'codex:high', '--base', '   ']);
+  assert.equal(blank.code, 1, blank.stderr);
+  assert.match(blank.stderr, /出错：起点不能是空的/);
+  const missing = await c.cli(['plan', 'dispatch', '测试', 'TASK-001', '--who', 'codex:high', '--base', 'no-such-branch']);
+  assert.equal(missing.code, 1, missing.stderr);
+  assert.match(missing.stderr, /出错：找不到起点「no-such-branch」/);
+  const blob = await c.git(['hash-object', '-w', '--', 'docs/TASK_LIST.md']);
+  const nonCommit = await c.cli(['plan', 'dispatch', '测试', 'TASK-001', '--who', 'codex:high', '--base', blob]);
+  assert.equal(nonCommit.code, 1, nonCommit.stderr);
+  assert.match(nonCommit.stderr, /出错：起点「[0-9a-f]{40}」不是提交/);
+  await noJobs(c.home);
+  assert.deepEqual((await readdir(join(c.home, 'planning-snapshots')).catch(() => [])).filter(name => name.endsWith('.json')), []);
+  const result = await c.cli(['plan', 'dispatch', '测试', 'TASK-001', '--who', 'codex:high', '--base', 'feature']);
+  assert.equal(result.code, 0, result.stderr);
+  const jobs = await c.jobs();
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].base, feature);
+  assert.notEqual(jobs[0].base, main);
+  assert.equal(await c.git(['-C', jobs[0].worktree, 'rev-parse', 'HEAD']), feature);
+  assert.equal(await readFile(join(jobs[0].worktree, 'src/only-on-branch.ts'), 'utf8'), 'export const only = 1;\n');
 });
