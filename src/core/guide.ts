@@ -14,7 +14,7 @@ import type { Who } from './roster.ts';
 import { effortNames } from './policy.ts';
 import { readSettings } from './settings.ts';
 import type { QuotaStop, Settings } from './settings.ts';
-import { readQuotaCache } from './quota.ts';
+import { readQuotaCache, withCurrentCodexWindows } from './quota.ts';
 import type { QuotaSnapshot } from './quota.ts';
 import { ownerActions } from './wait.ts';
 import { profiles } from './profiles.ts';
@@ -58,15 +58,17 @@ function workersSection(workers: Settings['workers'], listed: Listed, deepseek: 
 
 // 写法和 `xagents quota` 一致：这次没查到但有上一次的数据，照样列出并写明。
 function quotaLine(entry: QuotaSnapshot['providers'][number]) {
-  const bars = entry.bars.map(b => `${b.label} ${b.used === null ? '查不到' : `${b.approx ? '不到 ' : ''}${b.used}%`}，${localTime(b.reset)} 重置`).join('；');
+  const usage = (bar: QuotaSnapshot['providers'][number]['bars'][number]) => bar.status ? bar.status : bar.used === null ? '查不到' : `${bar.approx ? '不到 ' : ''}${bar.used}%`;
+  const bars = entry.bars.map(b => `${b.label} ${usage(b)}，${localTime(b.reset)} 重置`).join('；');
   return `套餐 ${entry.plan ?? '未知'}；${bars}${entry.reached ? `；已触顶：${entry.reached}` : ''}${entry.onDemand ? `；按量付费 ${entry.onDemand}` : ''}（数据时间 ${localTime(entry.at)}）`;
 }
 async function quotaSection(quotaStop: QuotaStop, listed: Listed) {
-  const endpoint = await codexEndpoint(), snapshot = await readQuotaCache(endpoint);
+  const endpoint = await codexEndpoint(), cached = await readQuotaCache(endpoint);
+  const snapshot = cached ? withCurrentCodexWindows(cached) : null;
   const head = ['### 各家额度（读的是缓存，不联网）', ''];
   if (!snapshot) return [...head, '还没有额度数据，先运行 `xagents quota`。', ...(endpoint.custom ? [customCodexQuotaLine] : [])].join('\n');
   const lines = snapshot.providers.filter(p => listed.some(l => l.icon === p.icon && l.reason === null)).map(entry => !entry.error ? `- ${entry.name}：${quotaLine(entry)}`
-    : entry.bars.some(b => b.used !== null) ? `- ${entry.name}：这次没查到（${entry.error}）；上一次的数据：${quotaLine(entry)}`
+    : entry.bars.some(b => b.status || b.used !== null) ? `- ${entry.name}：这次没查到（${entry.error}）；上一次的数据：${quotaLine(entry)}`
     : `- ${entry.name}：查不到（${entry.error}）`);
   return [...head, `查询时间 ${localTime(snapshot.queriedAt)}。`, ...lines, ...(endpoint.custom ? [customCodexQuotaLine] : []), '',
     `${quotaStop === null ? '主人没有设停派线：`xagents run` 不按用量拒绝；某家额度触顶时仍会拒绝' : `某家本期额度用到 ${quotaStop}%，\`xagents run\` 会拒绝派给它`}；缓存超过 10 分钟，\`run\` 会先重新查。要最新数字，运行 \`xagents quota\`。`].join('\n');

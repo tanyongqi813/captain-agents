@@ -2,7 +2,7 @@
 // 顺序固定：能不能达标，完成总成本，期限，最后才看剩余额度。余额高不是首选理由。
 import { active } from './job.ts';
 import type { Job } from './job.ts';
-import { checkQuota, quotaBar, quotaPool, quotaPoints } from './quota.ts';
+import { checkQuota, quotaBar, quotaPool, quotaPoints, withCurrentCodexWindows } from './quota.ts';
 import type { QuotaSnapshot } from './quota.ts';
 import type { QuotaStop } from './settings.ts';
 import type { WorkersPolicy } from './policy.ts';
@@ -93,21 +93,21 @@ function windowsOf(who: Who, quota: QuotaSnapshot | null, quotaStop: QuotaStop, 
     headroom: !fresh || quotaStop === null || bar.used === null || bar.approx ? null : quotaStop - bar.used,
   }));
 }
-function quotaGate(who: Who, input: DispatchAdviceInput, now: number): { gate: CandidateAdvice['gate']; uncertain: string[] } {
+function quotaGate(who: Who, input: DispatchAdviceInput, now: number, quota: QuotaSnapshot | null, quotaNow: Date): { gate: CandidateAdvice['gate']; uncertain: string[] } {
   const uncertain: string[] = [];
   if (!official(who)) return { gate: 'uncertain', uncertain: ['不占官方套餐，要看单独的预算'] };
-  if (!input.quota) return { gate: 'uncertain', uncertain: ['没有额度数据，不能当成零消耗或无限余额'] };
-  const entry = input.quota.providers.find(item => item.icon === isolationOf(who));
+  if (!quota) return { gate: 'uncertain', uncertain: ['没有额度数据，不能当成零消耗或无限余额'] };
+  const entry = quota.providers.find(item => item.icon === isolationOf(who));
   const clock = providerClock(entry?.at, now);
   if (!entry || entry.error) uncertain.push(entry?.error ? '这次没查到，沿用的旧数不能当成当前可派' : '额度查不到，不能当成零消耗或无限余额');
   else if (clock === 'stale') uncertain.push('这家的额度数据已过期，不能当成当前可派');
   else if (clock === 'invalid') uncertain.push('额度时间无效，不能当成当前可派');
-  const bars = windowsOf(who, input.quota, input.quotaStop, now);
+  const bars = windowsOf(who, quota, input.quotaStop, now);
   if (bars.length === 0) uncertain.push('额度查不到，不能当成零消耗或无限余额');
   if (bars.some(bar => bar.used === null)) uncertain.push('用量未知，不能当成 0 或无限');
   if (entry?.bars.some(bar => bar.approx && (isolationOf(who) === 'kimi' || bar.label === quotaPool(who).label))) uncertain.push('用量是近似值，不能当成确定余量');
   if (bars.some(bar => bar.reset === null)) uncertain.push('重置时间未知，不推算月底余额');
-  try { checkQuota(input.quota, [{ who }], false, input.quotaStop); }
+  try { checkQuota(quota, [{ who }], false, input.quotaStop, quotaNow); }
   catch (error) { return { gate: 'block', uncertain: [error instanceof Error ? error.message : String(error), ...uncertain] }; }
   if (uncertain.length) return { gate: 'uncertain', uncertain };
   return { gate: 'pass', uncertain };
@@ -153,6 +153,9 @@ function budgetStanding(who: Who, budgets: readonly AdviceBudget[], amount: numb
 
 export function dispatchAdvice(input: DispatchAdviceInput): DispatchAdvice {
   const now = Date.parse(input.now);
+  const quotaNow = new Date(now);
+  // 窗口、余量和停派共用这一份按 input.now 投影的当前额度。历史快照仍走原来的 used。
+  const quota = input.quota ? withCurrentCodexWindows(input.quota, quotaNow) : null;
   const notes: string[] = [];
   // 主人关掉的选手不是候选，不参与共享池、预算、币种和等待/求助判断。
   const enabledWhos = keptWhos.filter(who => isWho(who) && input.workers[who]?.enabled === true);
@@ -179,7 +182,7 @@ export function dispatchAdvice(input: DispatchAdviceInput): DispatchAdvice {
     if (inflight > 1) notes.push(`${quotaPool(who).name} 的${quotaPool(who).label}有多件在途，负担共享，不能把差额算成一件的成本`);
     const samples = comparable(input.samples, who, input.kind);
     const fullCost = costOf(samples);
-    const gate = quotaGate(who, input, now);
+    const gate = quotaGate(who, input, now, quota, quotaNow);
     const uncertain = [...gate.uncertain];
     const missing = input.unavailable?.find(item => item.who === who)?.reason;
     const forward = (input.forward ?? []).find(row => row.who === who);
@@ -191,8 +194,8 @@ export function dispatchAdvice(input: DispatchAdviceInput): DispatchAdvice {
     const historicalSeconds = samples.length > 0 && samples.every(item => typeof item.seconds === 'number') ? Math.max(...samples.map(item => item.seconds!)) : null;
     const seconds = input.mode === 'next' ? (forward?.seconds ?? null) : historicalSeconds;
     return {
-      who, pool: `${quotaPool(who).name}·${quotaPool(who).label}`, sharedWith: same, windows: windowsOf(who, input.quota, input.quotaStop, now),
-      dataAt: input.quota?.providers.find(item => item.icon === isolationOf(who))?.at ?? null,
+      who, pool: `${quotaPool(who).name}·${quotaPool(who).label}`, sharedWith: same, windows: windowsOf(who, quota, input.quotaStop, now),
+      dataAt: quota?.providers.find(item => item.icon === isolationOf(who))?.at ?? null,
       inflight, gate: blocked ? 'block' as const : gate.gate, uncertain, fullCost,
       deadline: deadlineOf(seconds, input.deadlineSeconds), fund: standing.fund,
     };

@@ -10,7 +10,7 @@ export const quotaLevel = (used: number | null, stop: QuotaStop = 80): '' | 'war
 export const topBar = (q: Quota) => q.bars.reduce<QuotaBar | undefined>((a, b) => (b.used ?? -1) > (a?.used ?? -1) ? b : a, undefined);
 // 顶栏的 Cursor 表示套餐整体消耗；子池可能已满，但不能代替总额度。
 export const headerQuotaBar = (q: Quota) => q.icon === 'cursor' ? q.bars.find(b => b.label === '总额度') : topBar(q);
-const barText = (b: QuotaBar) => b.used == null ? '查不到' : (b.approx ? '不到 ' : '') + b.used + '%';
+const barText = (b: QuotaBar) => b.status ? b.status : b.used == null ? '查不到' : (b.approx ? '不到 ' : '') + b.used + '%';
 export const dataTime = (q: Quota) => q.at ? `数据时间 ${fmtTime(q.at, true)}` : '还没有查到过';
 export const quotaFailure = (q: Quota) => q.at && q.bars.some(b => b.used !== null)
   ? `本次刷新失败，显示 ${fmtTime(q.at, true)} 的数据` : '本次刷新失败，暂无可用数据';

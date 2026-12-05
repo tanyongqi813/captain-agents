@@ -137,6 +137,8 @@ export type View = {
   // extraUsage 只有 Kimi 可能有：加油包（独立付费）元数据，只作文字展示，不画百分比、不进额度环、不影响派发。
   quota: { name: string; icon: Provider; plan: string | null; at: string | null; failed?: true; failureReason?: string; extraUsage?: { enabled: boolean | null; spent: number | null; monthlyLimit: number | null; balance: number | null; currency: string | null } | null; bars: {
     label: string; used: number | null; approx?: boolean; reset: string | null;
+    // 核心给出的窗口状态，例如“已过重置时间”。有状态时不再使用 used。
+    status?: string;
   }[] }[];
   quotaAt: string | null;
   moneyBudget?: import('./money-budget.ts').MoneyStatus | null;

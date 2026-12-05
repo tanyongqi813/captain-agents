@@ -621,3 +621,50 @@ test('真实手册入口读账户、任务、无人看守和安装情况，不�
   assert.deepEqual((await readdir(c.home)).sort(), before.home);
   assert.equal((await readdir(c.home)).includes('worktrees'), false);
 });
+
+test('建议按 input.now 投影 Codex：过期窗口余量未知且不含历史比例，窗口都过了旧触顶不拦，混合窗口里仍有效的触顶继续拒绝', () => {
+  const openAt = '2026-10-19T12:00:00.000Z';
+  const openReset = '2026-11-01T00:00:00.000Z';
+  const open = quota(openAt);
+  const openCodex = open.providers.find(item => item.icon === 'codex')!;
+  openCodex.bars[0] = { label: '周额度', used: 10, reset: openReset, windowMinutes: 10080, windowKey: 'secondary' };
+  openCodex.reached = '额度已用完';
+  const during = advise({ quota: open, now: openAt });
+  const duringCodex = during.candidates.find(item => item.who === 'codex')!;
+  assert.equal(duringCodex.gate, 'block');
+  assert.equal(duringCodex.windows[0]?.used, 10);
+  assert.equal(duringCodex.windows[0]?.headroom, 70);
+  const expiredAt = '2026-11-01T00:00:00.000Z';
+  const expired = quota(expiredAt);
+  const expiredCodex = expired.providers.find(item => item.icon === 'codex')!;
+  expiredCodex.bars[0] = { label: '周额度', used: 63.2, reset: expiredAt, windowMinutes: 10080, windowKey: 'secondary' };
+  expiredCodex.reached = '额度已用完';
+  const after = advise({ quota: expired, now: expiredAt });
+  const afterCodex = after.candidates.find(item => item.who === 'codex')!;
+  assert.notEqual(afterCodex.gate, 'block');
+  assert.equal(afterCodex.windows[0]?.used, null);
+  assert.equal(afterCodex.windows[0]?.headroom, null);
+  assert.doesNotMatch(formatDispatchAdvice(after), /63\.2/);
+  const before = structuredClone(expired), later = structuredClone(expired);
+  later.providers.find(item => item.icon === 'codex')!.bars[0]!.used = 63.6;
+  const compared = advise({ quota: expired, now: expiredAt, quotaDeltas: [{ who: 'codex', before, after: later }] });
+  assert.doesNotMatch(compared.notes.join('\n'), /跨重置或不可比/);
+  assert.equal(compared.candidates.find(item => item.who === 'codex')!.windows[0]?.used, null);
+  const mixed = quota(openAt);
+  const mixedCodex = mixed.providers.find(item => item.icon === 'codex')!;
+  mixedCodex.bars = [
+    { label: '5 小时额度', used: 12.5, reset: '2026-10-01T00:00:00.000Z', windowMinutes: 300, windowKey: 'primary' },
+    { label: '周额度', used: 10, reset: openReset, windowMinutes: 10080, windowKey: 'secondary' },
+  ];
+  mixedCodex.reached = 'secondary';
+  const blocked = advise({ quota: mixed, now: openAt });
+  assert.equal(blocked.candidates.find(item => item.who === 'codex')!.gate, 'block');
+  assert.equal(blocked.candidates.find(item => item.who === 'codex')!.windows[0]?.used, 10);
+  assert.equal(blocked.candidates.find(item => item.who === 'grok')!.windows[0]?.used, 10);
+  assert.equal(blocked.candidates.find(item => item.who === 'grok')!.windows[0]?.headroom, 70);
+  assert.doesNotMatch(formatDispatchAdvice(blocked), /12\.5/);
+  mixedCodex.reached = 'week';
+  assert.equal(advise({ quota: mixed, now: openAt }).candidates.find(item => item.who === 'codex')!.gate, 'block');
+  mixedCodex.reached = 'primary';
+  assert.notEqual(advise({ quota: mixed, now: openAt }).candidates.find(item => item.who === 'codex')!.gate, 'block');
+});

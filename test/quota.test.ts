@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile, utimes, readdir, symlink, stat } from 'node:fs/promises';
+import { chmod, mkdir, readFile, writeFile, utimes, readdir, symlink, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { desktopView, context, fixture, root, until } from './helpers.ts';
-import { boardQuota, checkQuota, ensureQuota, executeQuery, parseCodexQuota, parseCursorQuota, parseGrokQuota, queryCodexQuota, queryQuota, quotaBar, quotaDelta, readQuotaCache } from '../src/core/quota.ts';
+import { boardQuota, checkQuota, codexResetPassedStatus, ensureQuota, executeQuery, parseCodexQuota, parseCursorQuota, parseGrokQuota, queryCodexQuota, queryQuota, quotaBar, quotaDelta, readQuotaCache } from '../src/core/quota.ts';
 import { classifyKimiProvider, parseKimiUsage } from '../src/core/kimi-quota.ts';
 import { formatQuota } from '../src/cli/quota.ts';
 import type { QueryCommand, QuotaSnapshot, QuotaSnapshots } from '../src/core/quota.ts';
@@ -12,11 +12,16 @@ import { ensureHome, toolRoot } from '../src/core/paths.ts';
 import { localTime } from '../src/cli/format.ts';
 import { alive } from '../src/core/fsx.ts';
 import { whos, vendorOf } from '../src/core/roster.ts';
-import { quotaStops } from '../src/core/settings.ts';
+import { defaultLimits, quotaStops } from '../src/core/settings.ts';
+import type { QuotaStop } from '../src/core/settings.ts';
+import type { Who } from '../src/core/job.ts';
 
 const fixtures = join(root, 'test/fixtures/quota');
 const sample = (name: string) => readFile(join(fixtures, name), 'utf8');
 const at = '2026-09-29T04:00:00.000Z';
+const clock = new Date(at);
+// 旧夹具的重置时间在 2026-09-29 / 2026-10-05。停派和触顶仍按当时的时间判断，不让真实的“现在”把窗口当成已过期。
+const stopAt = (snapshot: QuotaSnapshot, chosen: { who: Who }[], force = false, quotaStop: QuotaStop = defaultLimits.quotaStop) => checkQuota(snapshot, chosen, force, quotaStop, clock);
 async function snapshot(): Promise<QuotaSnapshot> {
   return { queriedAt: at, providers: [parseCodexQuota(await sample('codex.jsonl'), at), parseGrokQuota(await sample('grok.json'), at), parseCursorQuota(await sample('cursor.txt'), at), { ...parseKimiUsage(await sample('kimi-usage.txt'), at), source: classifyKimiProvider(await sample('kimi-providers.json'), 'kimi-code/kimi-for-coding') }] };
 }
@@ -41,8 +46,8 @@ test('三家解析：Codex 周窗口、触顶；Grok 不到 1%；Cursor ANSI、�
   primaryWeek.payload.rate_limits.secondary = null;
   primaryWeek.payload.rate_limits.rate_limit_reached_type = 'primary';
   const reached = { ...data, providers: [parseCodexQuota(JSON.stringify(primaryWeek), at), ...data.providers.slice(1)] };
-  assert.throws(() => checkQuota(reached, [{ who: 'codex' }]), /已触顶/);
-  assert.doesNotThrow(() => checkQuota(reached, [{ who: 'codex' }], true));
+  assert.throws(() => stopAt(reached, [{ who: 'codex' }]), /已触顶/);
+  assert.doesNotThrow(() => stopAt(reached, [{ who: 'codex' }], true));
   const low = parseGrokQuota(await sample('grok-under-one.json'), at);
   assert.equal(low.bars[0].used, 1); assert.equal(low.bars[0].approx, true);
   assert.match(formatQuota({ queriedAt: at, providers: [low] }), /不到 1%/);
@@ -121,10 +126,10 @@ test('三家互不影响，调用参数、协议、空目录与缓存正确；10
 test('80% 四家分别拦截，未知用量不拦，快照跨重置/近似/缺失时不报差值', async () => {
   for (const who of ['codex', 'grok', 'cursor-grok', 'cursor-opus'] as const) {
     const data = await snapshot(), bar = quotaBar(data, who)!;
-    bar.used = 79.9; assert.doesNotThrow(() => checkQuota(data, [{ who }]));
-    bar.used = 80; assert.throws(() => checkQuota(data, [{ who }]), /--force/);
-    assert.doesNotThrow(() => checkQuota(data, [{ who }], true));
-    bar.used = null; assert.doesNotThrow(() => checkQuota(data, [{ who }]));
+    bar.used = 79.9; assert.doesNotThrow(() => stopAt(data, [{ who }]));
+    bar.used = 80; assert.throws(() => stopAt(data, [{ who }]), /--force/);
+    assert.doesNotThrow(() => stopAt(data, [{ who }], true));
+    bar.used = null; assert.doesNotThrow(() => stopAt(data, [{ who }]));
     const before = await snapshot(), after = structuredClone(before);
     quotaBar(after, who)!.used! += 0.3;
     assert.equal(quotaDelta({ who, quota_before: before, quota_after: after }), `${bar.label} +0.3%`);
@@ -136,24 +141,24 @@ test('80% 四家分别拦截，未知用量不拦，快照跨重置/近似/缺�
     assert.equal(quotaDelta({ who, quota_before: before, quota_after: after }), null);
   }
   const data = await snapshot(); data.providers[0].bars[0].used = 99;
-  assert.doesNotThrow(() => checkQuota(data, [{ who: 'codex' }]));
+  assert.doesNotThrow(() => stopAt(data, [{ who: 'codex' }]));
 });
 
 test('各选手按传入停派线判断：五档含边界，force、未知和近似用量保持原行为', async () => {
   // DeepSeek 借 Codex 跑但扣自己的余额：没有额度条，Codex 的周额度用到多少都不拦它。
   for (const who of whos.filter(w => vendorOf(w) === 'deepseek')) {
     const data = await snapshot(); quotaBar(data, 'codex')!.used = 100;
-    assert.equal(quotaBar(data, who), undefined); assert.doesNotThrow(() => checkQuota(data, [{ who }], false, 50));
+    assert.equal(quotaBar(data, who), undefined); assert.doesNotThrow(() => stopAt(data, [{ who }], false, 50));
   }
   for (const who of whos.filter(w => vendorOf(w) !== 'deepseek')) for (const stop of quotaStops.filter(stop => stop !== null)) {
     const data = await snapshot(), bar = quotaBar(data, who)!;
     if (!bar) continue;
-    bar.used = stop - 0.1; assert.doesNotThrow(() => checkQuota(data, [{ who }], false, stop));
-    bar.used = stop; assert.throws(() => checkQuota(data, [{ who }], false, stop), new RegExp(`已用 ${stop}%，到了设置里的停派线 ${stop}%`));
-    assert.doesNotThrow(() => checkQuota(data, [{ who }], true, stop));
-    bar.approx = true; assert.doesNotThrow(() => checkQuota(data, [{ who }], false, stop));
+    bar.used = stop - 0.1; assert.doesNotThrow(() => stopAt(data, [{ who }], false, stop));
+    bar.used = stop; assert.throws(() => stopAt(data, [{ who }], false, stop), new RegExp(`已用 ${stop}%，到了设置里的停派线 ${stop}%`));
+    assert.doesNotThrow(() => stopAt(data, [{ who }], true, stop));
+    bar.approx = true; assert.doesNotThrow(() => stopAt(data, [{ who }], false, stop));
     delete bar.approx;
-    bar.used = null; assert.doesNotThrow(() => checkQuota(data, [{ who }], false, stop));
+    bar.used = null; assert.doesNotThrow(() => stopAt(data, [{ who }], false, stop));
   }
 });
 
@@ -195,8 +200,17 @@ test('CLI 替身查询写缓存；派活拦截在建任务前，force 放行，�
   const data: QuotaSnapshot = JSON.parse(quota.stdout); assert.deepEqual(data.providers.filter(p => p.error).map(p => [p.name, p.error]), [], '四家替身查询都应成功，Claude 只返回中性的“暂无可查询额度”（含 Kimi 的 provider list + 交互 /usage 两段）；偶发失败时这里会写出是哪家、什么错');
   assert.equal(data.providers.length, 5);
   assert.equal(data.providers.find(p => p.icon === 'claude')?.plan, '暂无可查询额度');
+  const shownCodex = data.providers.find(p => p.icon === 'codex')!;
+  assert.ok(shownCodex.bars.length >= 2 && shownCodex.bars.every(bar => bar.used === null && bar.status === codexResetPassedStatus));
+  assert.equal(JSON.stringify(shownCodex).includes('12.5') || JSON.stringify(shownCodex).includes('63.2'), false);
+  assert.equal(data.providers.find(p => p.icon === 'grok')?.bars[0]?.used, 32.7);
+  assert.deepEqual(data.providers.find(p => p.icon === 'cursor')?.bars.map(bar => bar.used), [36.2, 12.3, 84.7]);
+  const cachedQuota = JSON.parse(await readFile(join(c.home, 'cache', 'quota.json'), 'utf8')) as QuotaSnapshot;
+  assert.deepEqual(cachedQuota.providers.find(p => p.icon === 'codex')?.bars.map(bar => bar.used), [12.5, 63.2]);
   assert.match((await c.cli(['quota'], extra)).stdout, /自家模型池/);
   const before = await snapshot(); before.queriedAt = new Date().toISOString(); quotaBar(before, 'codex')!.used = 80;
+  const stillOpen = new Date(Date.now() + 86_400_000).toISOString();
+  for (const bar of before.providers[0].bars) bar.reset = stillOpen;
   await writeFile(join(c.home, 'cache/quota.json'), JSON.stringify(before));
   const denied = await c.cli(['run', c.task, '--summary', '完成本次测试任务', '--who', 'codex:high'], extra);
   assert.equal(denied.code, 1); assert.match(denied.stderr, /--force/); assert.equal((await c.jobs()).length, 0);
@@ -338,7 +352,7 @@ test('某一家这次查不到：保留那家上一次的数据和时间，写�
   assert.equal(grok.error, '查询超时'); assert.equal(grok.at, at); assert.equal(grok.bars[0].used, first.providers[1].bars[0].used);
   assert.equal(cursor.error, undefined); assert.equal(cursor.at, later.toISOString());
   assert.deepEqual(await readQuotaCache(), second);
-  const shown = boardQuota(second);
+  const shown = boardQuota(second, later);
   assert.equal(shown[0].failed, true); assert.equal(shown[0].at, at); assert.equal(shown[0].bars[1].used, codex.bars[1].used);
   assert.equal(shown[2].failed, undefined); assert.equal(shown[2].at, later.toISOString());
   assert.equal(quotaBar(second, 'codex'), undefined); // 旧数据只给人看，不参与拦截和差值
@@ -372,13 +386,145 @@ test('额度数据时间：CLI 用本地时间 MM-DD HH:mm', async () => {
 test('不设限放行 99%，仍拒绝已触顶；90% 的边界为 89 放行、90 拒绝', async () => {
   const data = await snapshot(), bar = quotaBar(data, 'codex')!;
   bar.used = 99;
-  assert.doesNotThrow(() => checkQuota(data, [{ who: 'codex' }], false, null));
+  assert.doesNotThrow(() => stopAt(data, [{ who: 'codex' }], false, null));
   data.providers.find(p => p.icon === 'codex')!.reached = '额度已用完';
-  assert.throws(() => checkQuota(data, [{ who: 'codex' }], false, null), /已触顶/);
-  assert.doesNotThrow(() => checkQuota(data, [{ who: 'codex' }], true, null));
+  assert.throws(() => stopAt(data, [{ who: 'codex' }], false, null), /已触顶/);
+  assert.doesNotThrow(() => stopAt(data, [{ who: 'codex' }], true, null));
   delete data.providers.find(p => p.icon === 'codex')!.reached;
   bar.used = 89;
-  assert.doesNotThrow(() => checkQuota(data, [{ who: 'codex' }], false, 90));
+  assert.doesNotThrow(() => stopAt(data, [{ who: 'codex' }], false, 90));
   bar.used = 90;
-  assert.throws(() => checkQuota(data, [{ who: 'codex' }], false, 90), /停派线 90%/);
+  assert.throws(() => stopAt(data, [{ who: 'codex' }], false, 90), /停派线 90%/);
+});
+
+test('Codex 按事件时间取最新；过期窗口用量未知且不拦，历史点数仍在', async t => {
+  const c = await local(t), dir = join(c.temp, 'sessions');
+  await mkdir(join(dir, 'nested'), { recursive: true });
+  const base = JSON.parse(await sample('codex.jsonl'));
+  const primaryReset = 1790683200, weekReset = 1791201600;
+  const row = (primaryUsed: number, weekUsed: number, stamp: string | null, reached?: string) => {
+    const copy = structuredClone(base);
+    copy.payload.rate_limits.primary.used_percent = primaryUsed;
+    copy.payload.rate_limits.primary.resets_at = primaryReset;
+    copy.payload.rate_limits.secondary.used_percent = weekUsed;
+    copy.payload.rate_limits.secondary.resets_at = weekReset;
+    copy.payload.rate_limits.rate_limit_reached_type = reached ?? null;
+    if (stamp) copy.timestamp = stamp;
+    return JSON.stringify(copy);
+  };
+  const newerEvent = '2026-09-29T06:00:00.000Z', olderEvent = '2026-09-29T02:00:00.000Z';
+  const olderFile = join(dir, 'nested', 'older.jsonl'), newerFile = join(dir, 'newer.jsonl');
+  // 文件里后写的事件更旧；修改时间更新的另一份会话事件更旧。都应让位于事件时间最新的那条。
+  await writeFile(olderFile, `${row(11, 21, newerEvent)}\n${row(3, 4, olderEvent)}\n`);
+  await writeFile(newerFile, `${row(40, 41, olderEvent)}\n{"rate_limits":\n`);
+  await utimes(olderFile, new Date('2026-09-29T01:00:00Z'), new Date('2026-09-29T01:00:00Z'));
+  await utimes(newerFile, new Date('2026-09-29T08:00:00Z'), new Date('2026-09-29T08:00:00Z'));
+  await writeFile(join(dir, 'shot.png'), row(99, 99, '2026-09-29T12:00:00.000Z'));
+  await writeFile(join(dir, 'codex.log'), row(98, 98, '2026-09-29T12:00:00.000Z'));
+  const outside = join(c.temp, 'outside.jsonl');
+  await writeFile(outside, `${row(77, 77, '2026-09-29T11:00:00.000Z')}\n`);
+  await symlink(outside, join(dir, 'link.jsonl'));
+  const legacy = join(dir, 'legacy.jsonl');
+  await writeFile(legacy, `${row(55, 56, null)}\n`);
+  await utimes(legacy, new Date('2026-09-29T09:00:00Z'), new Date('2026-09-29T09:00:00Z'));
+  // 读不了的子目录里即使有更新的事件，也不能挡住已经读到的会话。Windows 的权限位挡不住文件主，这项只在能拒绝读取的系统上做。
+  const blocked = process.platform === 'win32' ? undefined : join(dir, 'blocked');
+  if (blocked) {
+    await mkdir(blocked);
+    await writeFile(join(blocked, 'hidden.jsonl'), `${row(66, 67, '2026-09-29T10:00:00.000Z')}\n`);
+    await chmod(blocked, 0);
+  }
+  const afterPrimary = new Date('2026-09-30T00:00:00.000Z'), afterWeek = new Date('2026-10-06T00:00:00.000Z');
+  const execute = async (cmd: QueryCommand) => cmd.file === 'grok' ? sample('grok.json') : sample('cursor.txt');
+  const listed = { windows: false, found: async (icon: string) => icon !== 'kimi' };
+  let picked, openWeek;
+  try {
+    picked = await queryCodexQuota(dir);
+    openWeek = await queryQuota({ ...listed, sessionsDir: dir, now: afterPrimary, execute });
+  } finally {
+    if (blocked) await chmod(blocked, 0o755);
+  }
+  assert.equal(picked.bars[0].used, 11);
+  assert.equal(picked.bars[1].used, 21);
+  assert.equal(picked.at, newerEvent);
+  const codex = openWeek.providers.find(p => p.icon === 'codex')!;
+  const cached = await readQuotaCache();
+  assert.equal(cached?.providers.find(p => p.icon === 'codex')?.bars[0].used, 11);
+  assert.equal(cached?.providers.find(p => p.icon === 'codex')?.bars[1].used, 21);
+  const midway = boardQuota(cached, afterPrimary).find(p => p.icon === 'codex')!;
+  assert.equal(midway.bars[0].status, codexResetPassedStatus);
+  assert.equal(midway.bars[0].used, null);
+  assert.equal(midway.bars[0].reset, '2026-09-29T12:00:00.000Z');
+  assert.equal(midway.bars[1].status, undefined);
+  assert.equal(midway.bars[1].used, 21);
+  const midwayText = formatQuota(openWeek, false, afterPrimary);
+  assert.match(midwayText, /5 小时额度 已过重置时间/);
+  assert.match(midwayText, /周额度 21%/);
+  assert.doesNotMatch(midwayText, /5 小时额度 11%/);
+  assert.doesNotThrow(() => checkQuota(openWeek, [{ who: 'codex' }], false, 50, afterPrimary));
+  const hotWeek = structuredClone(openWeek);
+  hotWeek.providers.find(p => p.icon === 'codex')!.bars[1].used = 90;
+  assert.throws(() => checkQuota(hotWeek, [{ who: 'codex' }], false, 80, afterPrimary), /周额度已用 90%/);
+  assert.doesNotThrow(() => checkQuota(hotWeek, [{ who: 'codex' }], false, 80, afterWeek));
+  const reached = structuredClone(openWeek);
+  reached.providers.find(p => p.icon === 'codex')!.reached = 'primary';
+  assert.doesNotThrow(() => checkQuota(reached, [{ who: 'codex' }], false, 50, afterPrimary));
+  reached.providers.find(p => p.icon === 'codex')!.reached = 'secondary';
+  assert.throws(() => checkQuota(reached, [{ who: 'codex' }], false, 50, afterPrimary), /已触顶/);
+  assert.doesNotThrow(() => checkQuota(reached, [{ who: 'codex' }], false, 50, afterWeek));
+  const unknownReached = structuredClone(openWeek);
+  unknownReached.providers.find(p => p.icon === 'codex')!.reached = '额度已用完';
+  assert.throws(() => checkQuota(unknownReached, [{ who: 'codex' }], false, 50, afterPrimary), /已触顶/);
+  assert.doesNotThrow(() => checkQuota(unknownReached, [{ who: 'codex' }], false, 50, afterWeek));
+  const timeless = structuredClone(openWeek);
+  const timelessCodex = timeless.providers.find(p => p.icon === 'codex')!;
+  timelessCodex.reached = '额度已用完';
+  for (const bar of timelessCodex.bars) bar.reset = null;
+  assert.throws(() => checkQuota(timeless, [{ who: 'codex' }], false, 50, afterWeek), /已触顶/);
+  const reversed = structuredClone(openWeek);
+  const reversedCodex = reversed.providers.find(p => p.icon === 'codex')!;
+  reversedCodex.bars = [reversedCodex.bars[1]!, reversedCodex.bars[0]!];
+  reversedCodex.reached = 'primary';
+  assert.doesNotThrow(() => checkQuota(reversed, [{ who: 'codex' }], false, 50, afterPrimary));
+  const keyed = structuredClone(openWeek);
+  const keyedCodex = keyed.providers.find(p => p.icon === 'codex')!;
+  delete keyedCodex.bars[0]!.windowKey;
+  keyedCodex.reached = 'primary';
+  assert.throws(() => checkQuota(keyed, [{ who: 'codex' }], false, 50, afterPrimary), /已触顶/);
+  const legacyOrder = structuredClone(openWeek);
+  const legacyCodex = legacyOrder.providers.find(p => p.icon === 'codex')!;
+  for (const bar of legacyCodex.bars) delete bar.windowKey;
+  legacyCodex.reached = 'primary';
+  assert.doesNotThrow(() => checkQuota(legacyOrder, [{ who: 'codex' }], false, 50, afterPrimary));
+  legacyCodex.reached = 'secondary';
+  assert.throws(() => checkQuota(legacyOrder, [{ who: 'codex' }], false, 50, afterPrimary), /已触顶/);
+  const expired = boardQuota(openWeek, afterWeek).find(p => p.icon === 'codex')!;
+  assert.equal(expired.bars[1].status, codexResetPassedStatus);
+  assert.equal(expired.bars[1].used, null);
+  const expiredText = formatQuota(openWeek, false, afterWeek);
+  assert.match(expiredText, /周额度 已过重置时间/);
+  assert.doesNotMatch(expiredText, /周额度 21%/);
+  const before = structuredClone(openWeek), after = structuredClone(openWeek);
+  after.providers.find(p => p.icon === 'codex')!.bars[1].used = 21.4;
+  assert.equal(quotaDelta({ who: 'codex', quota_before: before, quota_after: after }), '周额度 +0.4%');
+  assert.doesNotThrow(() => checkQuota(after, [{ who: 'codex' }], false, 50, afterWeek));
+  assert.equal(quotaBar(before, 'codex')?.used, 21);
+  assert.equal(quotaBar(after, 'codex')?.used, 21.4);
+  assert.equal(quotaDelta({ who: 'codex', quota_before: before, quota_after: after }), '周额度 +0.4%');
+
+  const failed = await queryQuota({ ...listed, sessionsDir: join(c.temp, 'missing'), now: afterWeek, execute: async () => { throw new Error('查询超时'); } });
+  const kept = failed.providers.find(p => p.icon === 'codex')!;
+  assert.match(kept.error ?? '', /ENOENT|no such/i);
+  assert.equal(kept.bars[1].used, codex.bars[1].used);
+  assert.equal(kept.reached, undefined);
+  const keptView = boardQuota(failed, afterWeek).find(p => p.icon === 'codex')!;
+  assert.equal(keptView.bars[0].status, codexResetPassedStatus);
+  assert.equal(keptView.bars[1].status, codexResetPassedStatus);
+  assert.equal(keptView.bars[1].used, null);
+  assert.equal((await readQuotaCache())?.providers.find(p => p.icon === 'codex')?.bars[1].used, 21);
+  const keptText = formatQuota(failed, false, afterWeek);
+  assert.match(keptText, /Codex：这次没查到/);
+  assert.match(keptText, /周额度 已过重置时间/);
+  assert.doesNotMatch(keptText, /周额度 21%/);
+  assert.doesNotThrow(() => checkQuota(failed, [{ who: 'codex' }, { who: 'grok' }], false, 50, afterWeek));
 });

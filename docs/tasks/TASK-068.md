@@ -1,7 +1,7 @@
 # TASK-068 — Codex 额度显示读到旧数据
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P2`
 - difficulty: `Medium`
 - dependencies: `none`
@@ -29,6 +29,8 @@
 ## 依赖与排序
 P2，不急；工作台正式启用前修好。
 
+2026-12-05 带备注收口。保留最多 20 份会话的扫描范围，范围内按事件时间取最新额度；已过窗口在当前用量入口显示为未知，旧比例继续供历史统计。类型、核心、界面、构建和本机替身窗口通过，验证未读取真实会话。[复审记录](../reviews/TASK-068/attempt-02.md)
+
 ## 主要接口
 - `src/core/quota.ts`（`queryCodexQuota`、`parseCodexQuota`、`keepPrevious`）
 - `test/quota.test.ts` 或新的 Codex 额度测试
@@ -37,5 +39,5 @@ P2，不急；工作台正式启用前修好。
 只读会话文件里的额度字段，不读、不打印会话内容。
 
 ## 微批边界
-- expected_primary_files: `2`
-- exception_reason: `none`
+- expected_primary_files: `5`
+- exception_reason: `核心额度投影、CLI 和桌面需一起展示同一窗口状态，并保留目录读取、历史点数和调度行为的现有测试。`

@@ -71,10 +71,10 @@ test('xagents guide：先是手册全文，再是“这台机器现在的情况�
     codex: { enabled: false, efforts: ['high'], fast: false },
     grok: { enabled: true, efforts: ['medium', 'high'], fast: true },
   }, limits: { maxRunning: 2, quotaStop: 60 } }));
-  const reset = '2026-10-04T01:00:00.000Z', queried = '2026-09-30T00:50:00.000Z';
+  const reset = '2026-10-04T01:00:00.000Z', queried = '2026-09-30T00:50:00.000Z', codexReset = '2099-10-04T01:00:00.000Z';
   await mkdir(join(c.home, 'cache'), { recursive: true });
   await writeFile(join(c.home, 'cache', 'quota.json'), JSON.stringify({ queriedAt: queried, providers: [
-    { name: 'Codex', icon: 'codex', plan: 'pro', at: queried, bars: [{ label: '周额度', used: 12, reset, windowMinutes: 10080 }] },
+    { name: 'Codex', icon: 'codex', plan: 'pro', at: queried, bars: [{ label: '周额度', used: 12, reset: codexReset, windowMinutes: 10080 }] },
     { name: 'Grok', icon: 'grok', plan: 'super', at: '2026-09-30T00:30:00.000Z', error: '网络不通', bars: [{ label: '本期额度', used: 41, reset }] },
     { name: 'Cursor', icon: 'cursor', plan: null, at: null, error: '界面可能改了', bars: [{ label: '自家模型池', used: null, reset: null }, { label: '其他模型池', used: null, reset: null }] },
   ] }));
@@ -104,7 +104,7 @@ test('xagents guide：先是手册全文，再是“这台机器现在的情况�
 
   // 额度：查到的、这次没查到但有上一次的、一直查不到的，各按 xagents quota 的写法。
   assert.match(appendix, new RegExp(`查询时间 ${local(queried)}`));
-  assert.match(appendix, new RegExp(`- Codex：套餐 pro；周额度 12%，${local(reset)} 重置（数据时间 ${local(queried)}）`));
+  assert.match(appendix, new RegExp(`- Codex：套餐 pro；周额度 12%，${local(codexReset)} 重置（数据时间 ${local(queried)}）`));
   assert.match(appendix, new RegExp(`- Grok：这次没查到（网络不通）；上一次的数据：套餐 super；本期额度 41%，${local(reset)} 重置（数据时间 ${local('2026-09-30T00:30:00.000Z')}）`));
   assert.match(appendix, /- Cursor：查不到（界面可能改了）/);
   assert.match(appendix, /派活限制：同时最多 2 件；额度用到 60% 停派（设置 → 选手与模型）/);
@@ -143,6 +143,29 @@ test('xagents guide：登记处是空的也能用，额度没查过时提示先�
   for (const who of whos) assert.ok(result.stdout.includes(`（${who}）`));
   assert.equal((result.stdout.match(/：还没做过活$/gm) ?? []).length, whos.length);
   const extra = await c.cli(['guide', '多余']); assert.equal(extra.code, 1); assert.match(extra.stderr, /参数数量不对/);
+});
+
+test('手册额度附录投影过期的 Codex 窗口，并写出状态；其他家仍显示原来的百分比', async t => {
+  const c = await context(t, false);
+  const queried = '2026-09-29T04:00:00.000Z';
+  const primaryReset = '2026-09-29T12:00:00.000Z', weekReset = '2026-10-05T12:00:00.000Z';
+  await mkdir(join(c.home, 'cache'), { recursive: true });
+  await writeFile(join(c.home, 'cache', 'quota.json'), JSON.stringify({ queriedAt: queried, providers: [
+    { name: 'Codex', icon: 'codex', plan: 'pro', at: queried, reached: 'week', bars: [
+      { label: '5 小时额度', used: 12.5, reset: primaryReset, windowMinutes: 300, windowKey: 'primary' },
+      { label: '周额度', used: 63.2, reset: weekReset, windowMinutes: 10080, windowKey: 'secondary' },
+    ] },
+    { name: 'Grok', icon: 'grok', plan: 'super', at: queried, bars: [{ label: '本期额度', used: 41, reset: '2026-10-04T01:00:00.000Z' }] },
+  ] }));
+  const result = await c.cli(['guide']);
+  assert.equal(result.code, 0, result.stderr);
+  const appendix = result.stdout.slice(result.stdout.indexOf('## 这台机器现在的情况'));
+  assert.match(appendix, new RegExp(`- Codex：套餐 pro；5 小时额度 已过重置时间，${local(primaryReset)} 重置；周额度 已过重置时间，${local(weekReset)} 重置（数据时间 ${local(queried)}）`));
+  assert.doesNotMatch(appendix, /12\.5|63\.2/);
+  assert.doesNotMatch(appendix, /- Codex：套餐 pro；.*已触顶/);
+  assert.match(appendix, /本期额度 41%/);
+  assert.match(appendix, /周额度 查不到/);
+  assert.doesNotMatch(appendix, /Codex：不能派/);
 });
 
 test('guideAppendix()：登记处连 jobs 目录都没有时不报错，也不联网查额度', async t => {

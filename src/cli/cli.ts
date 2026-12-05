@@ -29,7 +29,7 @@ import { dashboard, ranges } from '../core/dashboard.ts';
 import { formatReport } from './report.ts';
 import { profilesTable } from './profiles.ts';
 import { listJobs } from '../core/job.ts';
-import { queryQuota } from '../core/quota.ts';
+import { queryQuota, withCurrentCodexWindows } from '../core/quota.ts';
 import { formatQuota } from './quota.ts';
 import { queryModels, refreshModelsWithBaseline, readModelsCache, viewModels, modelsCacheFrom } from '../core/models.ts';
 import { formatModels, formatDiscoveredModels } from './models.ts';
@@ -300,8 +300,9 @@ export async function main(args = process.argv.slice(2)): Promise<number> {
     }
     if (cmd === 'quota') {
       const p = parse(rest, [], ['json']); arity(p.positional, 0);
-      const quota = await queryQuota();
-      console.log(p.switches.has('json') ? JSON.stringify(quota, null, 2) : formatQuota(quota, (await codexEndpoint()).custom)); return 0;
+      const now = new Date();
+      const quota = withCurrentCodexWindows(await queryQuota(), now);
+      console.log(p.switches.has('json') ? JSON.stringify(quota, null, 2) : formatQuota(quota, (await codexEndpoint()).custom, now)); return 0;
     }
     if (cmd === 'models') {
       if (rest.length && (rest.length !== 1 || rest[0] !== 'refresh')) throw new Error('模型命令只支持 xagents models 或 xagents models refresh。');

@@ -71,7 +71,7 @@
 | [TASK-065](tasks/TASK-065.md) | 规划技能纳入仓库并与工作台契约同步 | DRAFT | P2 | Medium | none | none |
 | [TASK-066](tasks/TASK-066.md) | 按胶囊派活可以选派活起点 | PASSED | P2 | Medium | none | none |
 | [TASK-067](tasks/TASK-067.md) | Claude Code 选手登录、续接与设置页名单修正 | PASSED_WITH_NOTES | P1 | Medium | TASK-061 | none |
-| [TASK-068](tasks/TASK-068.md) | Codex 额度显示读到旧数据 | DRAFT | P2 | Medium | none | none |
+| [TASK-068](tasks/TASK-068.md) | Codex 额度显示读到旧数据 | PASSED_WITH_NOTES | P2 | Medium | none | none |
 | [TASK-069](tasks/TASK-069.md) | 桌面应用里的无人看守授权页 | DRAFT | P1 | Medium | TASK-043 | none |
 | [TASK-070](tasks/TASK-070.md) | 桌面选择缺省自动负责人 | PASSED_WITH_NOTES | P1 | Medium | TASK-062 | none |
 | [TASK-071](tasks/TASK-071.md) | 缺省自动负责人设置回归预期 | PASSED_WITH_NOTES | P1 | Low | TASK-062 | none |

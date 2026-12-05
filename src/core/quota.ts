@@ -5,8 +5,8 @@ import type { ListedOptions } from './listed.ts';
 import { nodeCommand, externalEnvironment } from './node-runtime.ts';
 import { killTree, treeSpawn } from './platform.ts';
 import { spawn } from 'node:child_process';
-import { createReadStream } from 'node:fs';
-import { mkdir, mkdtemp, readdir, rm, stat } from 'node:fs/promises';
+import { createReadStream, readdirSync, statSync } from 'node:fs';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -23,7 +23,9 @@ import type { Isolation } from './roster.ts';
 import type { KimiExtraUsage } from './kimi-quota.ts';
 import { KimiCustomProvider, KimiUsageUnavailable, queryKimiQuota, queryKimiSource } from './kimi-quota.ts';
 export type Provider = Isolation;
-export type QuotaBar = { label: string; used: number | null; approx?: boolean; reset: string | null; windowMinutes?: number };
+export type QuotaBar = { label: string; used: number | null; approx?: boolean; reset: string | null; windowMinutes?: number; windowKey?: 'primary' | 'secondary'; status?: string };
+// 当前额度展示和派活判断用的窗口状态。历史快照不写这个字段，点数仍按原来的 used 算。
+export const codexResetPassedStatus = '已过重置时间';
 export type QuotaEntry = { name: string; icon: Provider; plan: string | null; bars: QuotaBar[]; at: string | null; error?: string; reached?: string; onDemand?: string;
   source?: string;
   // Kimi 加油包：独立付费元数据，只展示不作额度；详见 kimi-quota.ts。
@@ -122,38 +124,88 @@ function iso(value: unknown): string | null {
 export function parseCodexQuota(line: string, modifiedAt: string): QuotaEntry {
   const limits = JSON.parse(line)?.payload?.rate_limits;
   if (!limits || typeof limits !== 'object') throw new Error('会话额度字段不完整');
-  const bars = [limits.primary, limits.secondary].filter(Boolean).map(window => ({
-    label: window.window_minutes === 10080 ? '周额度' : window.window_minutes === 300 ? '5 小时额度' : `${window.window_minutes ?? '未知'} 分钟额度`,
-    used: percent(window.used_percent), reset: typeof window.resets_at === 'number' ? iso(window.resets_at * 1000) : null,
-    windowMinutes: window.window_minutes,
-  }));
+  const bars = (['primary', 'secondary'] as const).flatMap(windowKey => {
+    const window = limits[windowKey];
+    if (!window || typeof window !== 'object') return [];
+    return [{
+      label: window.window_minutes === 10080 ? '周额度' : window.window_minutes === 300 ? '5 小时额度' : `${window.window_minutes ?? '未知'} 分钟额度`,
+      used: percent(window.used_percent), reset: typeof window.resets_at === 'number' ? iso(window.resets_at * 1000) : null,
+      windowMinutes: window.window_minutes, windowKey,
+    }];
+  });
   if (!bars.length) throw new Error('会话中没有额度窗口');
   return { name: 'Codex', icon: 'codex', plan: typeof limits.plan_type === 'string' ? limits.plan_type : null, bars, at: modifiedAt,
     ...(limits.rate_limit_reached_type ? { reached: String(limits.rate_limit_reached_type) } : {}) };
 }
+// 只认事件上的字符串时间。旧会话没有 timestamp，不能把别的数字当成事件时间。
+function legalEventTime(value: unknown): number | null {
+  if (!value || typeof value !== 'object') return null;
+  const stamp = (value as { timestamp?: unknown }).timestamp;
+  if (typeof stamp !== 'string' || !stamp.trim()) return null;
+  const ms = Date.parse(stamp);
+  return Number.isFinite(ms) ? ms : null;
+}
+type CodexSample = { entry: QuotaEntry; eventMs: number | null; mtimeMs: number; fileOrder: number; lineNo: number };
+// 一份会话读失败或末尾残行，不丢掉已经读到的完整额度，也不挡住目录里其他会话。
+async function readCodexSamples(file: string, mtimeMs: number, fileOrder: number): Promise<CodexSample[]> {
+  const found: CodexSample[] = [];
+  const input = createReadStream(file, { encoding: 'utf8' });
+  const lines = createInterface({ input, crlfDelay: Infinity });
+  let lineNo = 0;
+  try {
+    for await (const line of lines) {
+      lineNo += 1;
+      if (!line.includes('"rate_limits"')) continue;
+      try {
+        const eventMs = legalEventTime(JSON.parse(line));
+        const entry = parseCodexQuota(line, eventMs === null ? new Date(mtimeMs).toISOString() : new Date(eventMs).toISOString());
+        found.push({ entry, eventMs, mtimeMs, fileOrder, lineNo });
+      } catch { /* 末尾可能还在写，或这一行不是完整额度。 */ }
+    }
+  } catch { /* 打不开或读到一半：保留已解析的行。 */ }
+  finally { lines.close(); input.destroy(); }
+  return found;
+}
+function chooseCodexSample(samples: CodexSample[]): QuotaEntry | undefined {
+  const timed = samples.filter((sample): sample is CodexSample & { eventMs: number } => sample.eventMs !== null);
+  // 范围内只要有合法事件时间，就以它为准；没有 timestamp 的旧记录不能靠修改时间盖过去。
+  if (timed.length) {
+    timed.sort((a, b) => a.eventMs - b.eventMs || a.mtimeMs - b.mtimeMs || a.lineNo - b.lineNo);
+    return timed[timed.length - 1].entry;
+  }
+  if (!samples.length) return undefined;
+  const newest = Math.min(...samples.map(sample => sample.fileOrder));
+  const inFile = samples.filter(sample => sample.fileOrder === newest).sort((a, b) => a.lineNo - b.lineNo);
+  return inFile[inFile.length - 1]?.entry;
+}
+const codexSessionScanLimit = 20; // 只扫修改时间最新的 20 份 jsonl，不扩大到图片、日志或目录外文件。
 export async function queryCodexQuota(directory = join(homedir(), '.codex/sessions')): Promise<QuotaEntry> {
   const files: { file: string; mtimeMs: number }[] = [];
-  async function walk(dir: string) {
-    for (const entry of await readdir(dir, { withFileTypes: true })) {
-      const file = join(dir, entry.name);
-      if (entry.isDirectory()) await walk(file);
-      else if (entry.isFile() && entry.name.endsWith('.jsonl')) files.push({ file, mtimeMs: (await stat(file)).mtimeMs });
+  // 列目录用同步接口：权限被拒时只失败这一次，不会再冒出一次没人接的异步错误。
+  function walk(dir: string, root: boolean) {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); }
+    catch (error) { if (root) throw error; return; } // 子目录读失败不掩盖其他会话；根目录没有则照旧报错。
+    for (const entry of entries) {
+      try {
+        // 类型不明时目录项会再 stat；权限不够就跳过这一项，不挡其他会话。符号链接不跟随。
+        if (entry.isSymbolicLink()) continue;
+        const file = join(dir, entry.name);
+        if (entry.isDirectory()) walk(file, false);
+        else if (entry.isFile() && entry.name.endsWith('.jsonl')) files.push({ file, mtimeMs: statSync(file).mtimeMs });
+      } catch { /* 这一项读不了，换下一项。 */ }
     }
   }
-  await walk(directory); // 不跟随符号链接，不接触会话目录外的登录文件。
-  for (const { file, mtimeMs } of files.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 20)) {
-    let last: QuotaEntry | undefined;
-    const input = createReadStream(file, { encoding: 'utf8' });
-    const lines = createInterface({ input, crlfDelay: Infinity });
-    try {
-      for await (const line of lines) {
-        if (!line.includes('"rate_limits"')) continue;
-        try { last = parseCodexQuota(line, new Date(mtimeMs).toISOString()); }
-        catch { /* 会话末尾可能还在写；保留上一条完整额度。 */ }
-      }
-    } finally { lines.close(); input.destroy(); }
-    if (last) return last;
+  walk(directory, true);
+  const ranked = files.sort((a, b) => b.mtimeMs - a.mtimeMs || a.file.localeCompare(b.file)).slice(0, codexSessionScanLimit);
+  const samples: CodexSample[] = [];
+  for (let fileOrder = 0; fileOrder < ranked.length; fileOrder += 1) {
+    const { file, mtimeMs } = ranked[fileOrder];
+    try { samples.push(...await readCodexSamples(file, mtimeMs, fileOrder)); }
+    catch { /* 单份失败不掩盖其余有效会话。 */ }
   }
+  const chosen = chooseCodexSample(samples);
+  if (chosen) return chosen;
   throw new Error('最近 20 个会话里没有额度记录');
 }
 function billingReply(raw: string) {
@@ -319,19 +371,48 @@ export function quotaBar(snapshot: QuotaSnapshot | null | undefined, who: Who) {
   const { label } = quotaPool(who);
   return entry.bars.find(b => isolationOf(who) === 'codex' ? b.windowMinutes === 10080 : b.label === label);
 }
-export function checkQuota(snapshot: QuotaSnapshot, chosen: { who: Who }[], force = false, quotaStop: QuotaStop = defaultLimits.quotaStop) {
+// 只判断 Codex 窗口是否已过重置时间。别的厂家的 reset 不在这里解释。
+function codexWindowPassed(bar: QuotaBar, now: Date): boolean {
+  if (!bar.reset) return false;
+  const resetAt = Date.parse(bar.reset);
+  return Number.isFinite(resetAt) && resetAt <= now.getTime();
+}
+// 当前派活和展示用的副本：过期窗口用量改为未知。触顶已经对上某个过期窗口，或者每个窗口都过了重置时间，就去掉旧触顶；对不上、还有窗口没确认过期时保留。
+// 带 windowKey 的只认这个键，没有键的旧缓存才按原来的数组顺序（primary 在前、secondary 在后）。不改传入的快照，历史点数仍读原来的 used。
+function projectCodexEntry(entry: QuotaEntry, now: Date): QuotaEntry {
+  if (entry.icon !== 'codex') return entry;
+  const reachedKey = entry.reached === 'primary' || entry.reached === 'secondary' ? entry.reached : undefined;
+  const keyed = entry.bars.some(bar => bar.windowKey);
+  const reachedBar = reachedKey ? (keyed ? entry.bars.find(bar => bar.windowKey === reachedKey) : entry.bars[reachedKey === 'primary' ? 0 : 1]) : undefined;
+  const pointedExpired = Boolean(reachedBar && codexWindowPassed(reachedBar, now));
+  const allExpired = entry.bars.length > 0 && entry.bars.every(bar => codexWindowPassed(bar, now));
+  const dropReached = pointedExpired || allExpired;
+  if (!entry.bars.some(bar => codexWindowPassed(bar, now)) && !dropReached) return entry;
+  const bars = entry.bars.map(bar => {
+    if (!codexWindowPassed(bar, now)) return bar;
+    const { approx: _approx, ...rest } = bar;
+    return { ...rest, used: null, status: codexResetPassedStatus };
+  });
+  const { reached: _reached, ...rest } = entry;
+  return entry.reached && !dropReached ? { ...rest, bars, reached: entry.reached } : { ...rest, bars };
+}
+export function withCurrentCodexWindows(snapshot: QuotaSnapshot, now = new Date()): QuotaSnapshot {
+  return { ...snapshot, providers: snapshot.providers.map(entry => projectCodexEntry(entry, now)) };
+}
+export function checkQuota(snapshot: QuotaSnapshot, chosen: { who: Who }[], force = false, quotaStop: QuotaStop = defaultLimits.quotaStop, now = new Date()) {
   if (force) return;
+  const current = withCurrentCodexWindows(snapshot, now);
   for (const { who } of chosen) {
-    const codex = vendorOf(who) === 'codex' ? snapshot.providers.find(p => p.icon === 'codex') : undefined;
-    const kimi = isolationOf(who) === 'kimi' && vendorOf(who) === isolationOf(who) ? snapshot.providers.find(p => p.icon === 'kimi') : undefined;
+    const codex = vendorOf(who) === 'codex' ? current.providers.find(p => p.icon === 'codex') : undefined;
+    const kimi = isolationOf(who) === 'kimi' && vendorOf(who) === isolationOf(who) ? current.providers.find(p => p.icon === 'kimi') : undefined;
     // Kimi 按账户窗口逐个检查：5 小时、月度等任一到线都拒。其他家保持原有单条口径。
     const bars = isolationOf(who) === 'kimi' && vendorOf(who) === isolationOf(who)
       ? !kimi?.error ? kimi?.bars ?? [] : []
-      : [quotaBar(snapshot, who)].filter((bar): bar is QuotaBar => Boolean(bar));
+      : [quotaBar(current, who)].filter((bar): bar is QuotaBar => Boolean(bar));
     const hit = quotaStop === null ? undefined : bars.find(b => !b.approx && b.used !== null && b.used >= quotaStop);
     const exhausted = !kimi?.error ? kimi?.bars.find(b => !b.approx && b.used !== null && b.used >= 100) : undefined;
     const reached = !codex?.error && codex?.reached || exhausted;
-    const bar = exhausted ?? hit ?? quotaBar(snapshot, who);
+    const bar = exhausted ?? hit ?? quotaBar(current, who);
     if (reached || hit) {
       throw new Error(`${quotaPool(who).name} 的${bar?.label ?? '额度'}${reached ? '已触顶' : `已用 ${bar!.used}%，到了设置里的停派线 ${quotaStop}%`}，本次未派发。确实要派请加 --force。`);
     }
@@ -357,9 +438,10 @@ function quotaFailureReason(error: string): string {
   if (/账户来源/.test(error)) return '本次未能确认账户来源，请检查账户设置。';
   return '本次未能获取额度，请稍后重试；若持续失败，请检查连接和登录状态。';
 }
-export function boardQuota(snapshot: QuotaSnapshot | null) {
-  return (snapshot?.providers ?? (['codex', 'grok', 'cursor', 'kimi', 'claude'] as const).map(icon => unavailable(icon, '尚未查询')))
+export function boardQuota(snapshot: QuotaSnapshot | null, now = new Date()) {
+  const current = snapshot ? withCurrentCodexWindows(snapshot, now) : null;
+  return (current?.providers ?? (['codex', 'grok', 'cursor', 'kimi', 'claude'] as const).map(icon => unavailable(icon, '尚未查询')))
     .map(({ name, icon, plan, bars, at, error, extraUsage }) => ({ name, icon, plan, at, ...(snapshot && error ? { failed: true as const, failureReason: quotaFailureReason(error) } : {}),
       ...(extraUsage ? { extraUsage } : {}),
-      bars: bars.map(({ label, used, approx, reset }) => ({ label, used, ...(approx ? { approx } : {}), reset })) }));
+      bars: bars.map(({ label, used, approx, reset, status }) => ({ label, used, ...(approx ? { approx } : {}), reset, ...(status ? { status } : {}) })) }));
 }
