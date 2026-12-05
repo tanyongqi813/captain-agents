@@ -366,6 +366,138 @@ test('队列同意激活只认真实本地分支：仅有同名标签时拒绝�
   assert.equal((await readQueueActivation({ id: saved.id, fingerprint: saved.fingerprint, project: 'demo' })).base, base);
 });
 
+test('队列同意窗口：只读分支候选、暂停、受信负责人和脱敏投影，不启动', async t => {
+  const c = await world(t);
+  const { queueConsentActions, presentQueueConsent, presentQueueRuns } = await import('../app/main/autopilot-bridge.ts');
+  const { queueConsentCandidates } = await import('../src/core/queue-consent.ts');
+  const { randomUUID } = await import('node:crypto');
+  const { setArchived } = await import('../src/core/project.ts');
+  let refreshed = 0;
+  const bridge = queueConsentActions(async () => { refreshed++; });
+  const scope = { projects: ['demo'], concurrency: 1, attempts: 3, minutes: 60, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: new Date(Date.now() + 3600000).toISOString(), stopOnError: true as const };
+  const file = join(c.home, 'queue-consents.json');
+  await assert.rejects(bridge.pause([]), /编号/);
+  await assert.rejects(bridge.pause(['not-a-uuid', true]), /编号/);
+  await assert.rejects(bridge.pause(['not-a-uuid']), /编号无效/);
+  const base = (await c.git(['rev-parse', 'refs/heads/main'])).trim();
+  const shown = await queueConsentCandidates();
+  assert.deepEqual(shown, [{ name: 'demo', branch: 'main', base }]);
+  assert.deepEqual(Object.keys(shown[0]).sort(), ['base', 'branch', 'name']);
+  await setArchived('demo', true);
+  assert.deepEqual(await queueConsentCandidates(), []);
+  await setArchived('demo', false);
+  assert.deepEqual(await queueConsentCandidates(), [{ name: 'demo', branch: 'main', base }]);
+  const projectFile = join(c.home, 'projects', 'demo.json'), projectBytes = await readFile(projectFile, 'utf8');
+  await writeFile(projectFile, JSON.stringify({ ...JSON.parse(projectBytes), repo: join(c.temp, 'missing-repo') }));
+  assert.deepEqual(await queueConsentCandidates(), []);
+  await writeFile(projectFile, projectBytes);
+  await c.git(['checkout', '--detach']);
+  assert.deepEqual(await queueConsentCandidates(), []);
+  await c.git(['checkout', 'main']);
+  assert.deepEqual(await queueConsentCandidates(), [{ name: 'demo', branch: 'main', base }]);
+  const activation = { allowDraft: false, network: false, projects: [{ project: 'demo', branch: 'main', base }] };
+  await assert.rejects(bridge.record([{ confirmed: true, request: randomUUID(), scope: { ...scope, reviewers: ['grok:high'] }, activation }]), /受信/);
+  await assert.rejects(bridge.record([{ confirmed: false, request: randomUUID(), scope, activation }]), /明确确认/);
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+  assert.equal(refreshed, 0);
+  const request = randomUUID();
+  const savedView = await bridge.record([{ confirmed: true, request, scope, activation }]);
+  const saved = savedView.records[0];
+  assert.equal(saved.repos[0].repo, c.repo); assert.equal(refreshed, 1);
+  const projected = presentQueueConsent(savedView, { candidates: [{ name: 'demo', branch: 'main', base, repo: c.repo } as never], runs: [
+    { id: 'run-current', project: 'demo', taskId: 'TASK-001', state: 'executing', queued: true, authorizationId: saved.id },
+    { id: 'run-old', project: 'demo', taskId: 'TASK-002', state: 'reviewing', queued: true, authorizationId: 'other-auth' },
+    { id: 'run-once', project: 'demo', taskId: 'TASK-003', state: 'planning', queued: false, authorizationId: '' },
+    { id: 'run-done', project: 'demo', taskId: 'TASK-004', state: 'completed', queued: false, authorizationId: '' },
+  ], networkAllowed: false });
+  const text = JSON.stringify(projected);
+  assert.equal(text.includes(c.repo), false); assert.equal(text.includes(saved.fingerprint), false); assert.equal(text.includes(request), false);
+  assert.equal(text.includes('"repos"'), false); assert.equal(text.includes('"fingerprint"'), false); assert.equal(text.includes('"request"'), false);
+  assert.deepEqual(projected.records[0].activation, activation);
+  assert.deepEqual(projected.runs.map(item => item.kind), ['current', 'wrapup', 'single']);
+  assert.equal(projected.enabled, false); assert.equal(projected.networkAllowed, false);
+  const legacy = await bridge.record([{ confirmed: true, request: randomUUID(), scope }]);
+  assert.equal(legacy.records[0].activation, undefined);
+  assert.equal(presentQueueConsent(legacy, { candidates: [], runs: [], networkAllowed: false }).records[0].activation, undefined);
+  const paused = await bridge.pause([saved.id]);
+  assert.ok(paused.records[0].pausedAt); assert.equal(paused.records[0].repos[0].repo, c.repo); assert.equal(refreshed, 3);
+  const pausedBytes = await readFile(file, 'utf8');
+  await bridge.pause([saved.id]);
+  assert.equal(await readFile(file, 'utf8'), pausedBytes);
+  const wrapped = presentQueueRuns(paused.records, [{ id: 'run-current', project: 'demo', taskId: 'TASK-001', state: 'executing', queued: true, authorizationId: saved.id }]);
+  assert.equal(wrapped[0].kind, 'wrapup');
+  assert.equal(JSON.stringify(presentQueueConsent(paused, { candidates: [], runs: [], networkAllowed: false })).includes(c.repo), false);
+  assert.equal((await listAutopilots()).runs.length, 0); assert.deepEqual(await c.jobs(), []);
+});
+
+test('队列同意失败不把登记路径送出桥：未登记项目零写入，正常拒绝和授权仍兼容', async t => {
+  const c = await world(t);
+  const { queueConsentActions } = await import('../app/main/autopilot-bridge.ts');
+  const { randomUUID } = await import('node:crypto');
+  let refreshed = 0;
+  const bridge = queueConsentActions(async () => { refreshed++; });
+  const file = join(c.home, 'queue-consents.json');
+  const scope = { projects: ['missing'], concurrency: 1, attempts: 1, minutes: 1, writers: ['codex:high'], reviewers: ['codex-luna:high'], expires: new Date(Date.now() + 3600000).toISOString(), stopOnError: true as const };
+  const taken = (promise: Promise<unknown>) => promise.then(() => { throw new Error('应当拒绝'); }, (error: unknown) => error);
+  const hidden = (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.name, 'Error');
+    assert.equal(error.message, '队列同意没有完成。');
+    assert.equal(error.cause, undefined);
+    assert.equal(Object.hasOwn(error, 'code'), false);
+    assert.equal(Object.hasOwn(error, 'path'), false);
+    const text = JSON.stringify(Object.fromEntries(Object.getOwnPropertyNames(error).map(key => [key, (error as unknown as Record<string, unknown>)[key]])));
+    assert.equal(text.includes(c.home), false);
+    assert.equal(text.includes(c.repo), false);
+    assert.equal(text.includes('ENOENT'), false);
+    assert.equal(text.includes('missing.json'), false);
+    assert.equal(text.includes('[已隐去]'), false);
+    assert.equal(text.includes('sk-'), false);
+  };
+  hidden(await taken(bridge.record([{ confirmed: true, request: randomUUID(), scope }])));
+  await assert.rejects(readFile(file), { code: 'ENOENT' });
+  await assert.rejects(readFile(join(c.home, 'projects', 'missing.json')), { code: 'ENOENT' });
+  assert.equal(refreshed, 0);
+  await assert.rejects(bridge.read([true]), /读取队列同意不需要参数/);
+  await assert.rejects(bridge.record([{ confirmed: false }]), /请明确确认/);
+  await assert.rejects(bridge.pause([]), /暂停队列同意需要一个编号/);
+  await assert.rejects(bridge.revoke(['not-a-uuid']), /队列同意编号无效/);
+  const saved = await bridge.record([{ confirmed: true, request: randomUUID(), scope: { ...scope, projects: ['demo'] } }]);
+  assert.equal(saved.records[0].repos[0].repo, c.repo);
+  const paused = await bridge.pause([saved.records[0].id]);
+  assert.ok(paused.records[0].pausedAt);
+  const revoked = await bridge.revoke([saved.records[0].id]);
+  assert.ok(revoked.records[0].revokedAt);
+  assert.equal(refreshed, 3);
+  await writeFile(file, '{');
+  for (const call of [
+    () => bridge.read([]),
+    () => bridge.record([{ confirmed: true, request: randomUUID(), scope: { ...scope, projects: ['demo'] } }]),
+    () => bridge.pause([saved.records[0].id]),
+    () => bridge.revoke([saved.records[0].id]),
+  ]) hidden(await taken(call()));
+  assert.equal(await readFile(file, 'utf8'), '{');
+  assert.equal(refreshed, 3);
+  const leak = join(c.home, 'projects', 'missing.json');
+  const input = { confirmed: true, request: randomUUID(), scope: { ...scope, projects: ['demo'] } };
+  const standin = queueConsentActions(async () => { refreshed++; }, {
+    read: async () => { throw new Error(`登记片段 ${leak} {"repo":"${c.repo}"}`); },
+    record: async () => { throw new Error('队列同意范围无效。'); },
+    pause: async () => { throw new Error('凭据 sk-abcdefghij1234567890 不能出现'); },
+    revoke: async () => { throw Object.assign(new Error('read failed'), { code: 'EIO', errno: -5, syscall: 'read', path: leak }); },
+  });
+  hidden(await taken(standin.read([])));
+  const kept = await taken(standin.record([input]));
+  assert.ok(kept instanceof Error);
+  assert.equal(kept.message, '队列同意范围无效。');
+  assert.equal(kept.cause, undefined);
+  hidden(await taken(standin.pause([saved.records[0].id])));
+  hidden(await taken(standin.revoke([saved.records[0].id])));
+  assert.equal(refreshed, 3);
+  assert.equal((await listAutopilots()).runs.length, 0);
+  assert.deepEqual(await c.jobs(), []);
+});
+
 async function cacheCodex(home: string, models: string[], error?: string) {
   const at = new Date().toISOString();
   await mkdir(join(home, 'cache'), { recursive: true });

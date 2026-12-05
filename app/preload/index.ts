@@ -11,6 +11,7 @@ const bridge: XaBridge = {
   feishuDisconnect: (...args: unknown[]) => ipcRenderer.invoke(channels.feishuDisconnect, ...args),
   queueConsentRead: (...args: unknown[]) => ipcRenderer.invoke(channels.queueConsentRead, ...args),
   queueConsentRecord: (...args: unknown[]) => ipcRenderer.invoke(channels.queueConsentRecord, ...args),
+  queueConsentPause: (...args: unknown[]) => ipcRenderer.invoke(channels.queueConsentPause, ...args),
   queueConsentRevoke: (...args: unknown[]) => ipcRenderer.invoke(channels.queueConsentRevoke, ...args),
   autopilotStart: (...args: unknown[]) => ipcRenderer.invoke(channels.autopilotStart, ...args),
   autopilotStop: (...args: unknown[]) => ipcRenderer.invoke(channels.autopilotStop, ...args),

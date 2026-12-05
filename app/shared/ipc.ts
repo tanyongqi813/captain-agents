@@ -1,4 +1,4 @@
-import type { QueueActivation, QueueConsent, QueueConsentScope } from '../../src/core/queue-consent.ts';
+import type { QueueActivation, QueueBranchCandidate, QueueConsentScope } from '../../src/core/queue-consent.ts';
 import type { View } from '../../src/core/view-types.ts';
 import type { ProjectCheck } from '../../src/core/project-check.ts';
 import type { WorkersPolicy } from '../../src/core/policy.ts';
@@ -18,7 +18,7 @@ export const channels = {
   projectUpdate: 'xa:project-update', projectRemove: 'xa:project-remove', projectCheck: 'xa:project-check',
   planDispatch: 'xa:plan-dispatch', planSpec: 'xa:plan-spec',
   autopilotStart: 'xa:autopilot-start', autopilotStop: 'xa:autopilot-stop',
-  queueConsentRead: 'xa:queue-consent-read', queueConsentRecord: 'xa:queue-consent-record', queueConsentRevoke: 'xa:queue-consent-revoke',
+  queueConsentRead: 'xa:queue-consent-read', queueConsentRecord: 'xa:queue-consent-record', queueConsentPause: 'xa:queue-consent-pause', queueConsentRevoke: 'xa:queue-consent-revoke',
   feishuStatus: 'xa:feishu-status', feishuConnect: 'xa:feishu-connect', feishuTest: 'xa:feishu-test', feishuDisconnect: 'xa:feishu-disconnect',
   decide: 'xa:decide', redo: 'xa:redo', stop: 'xa:stop', comment: 'xa:comment',
   teamSay: 'xa:team-say', teamStop: 'xa:team-stop',
@@ -61,6 +61,13 @@ export type RegisteredProject = { name: string; label: string; repo: string };
 export type PlanDispatchInput = { project: string; taskId: string; who: string[]; ro?: boolean };
 export type AutopilotInput = { project: string; taskId: string; writer: string; reviewer: string;
   policy: 'short' | 'standard' | 'long'; permission: 'workspace-write'; network: boolean; leadReview?: boolean };
+export type { QueueBranchCandidate };
+export type QueueConsentRecordView = { id: string; at: string; scope: QueueConsentScope; activation?: QueueActivation; pausedAt?: string; revokedAt?: string };
+export type QueueRunKind = 'current' | 'wrapup' | 'single';
+export type QueueRunView = { id: string; project: string; taskId: string; kind: QueueRunKind;
+  state: 'planning' | 'executing' | 'reviewing' | 'verifying' | 'diagnosing' | 'recovering' };
+export type QueueConsentWindow = { enabled: false; activation: 'blocked'; records: QueueConsentRecordView[];
+  candidates: QueueBranchCandidate[]; runs: QueueRunView[]; networkAllowed: boolean };
 // 打开 Task Spec（docs/tasks/TASK-006.md）：窗口只交已登记项目名和 TASK-005 解析出来的仓库内相对路径
 // （docs/tasks/TASK-数字.md）；主进程按登记处的仓库重新解析，绝对路径、任意文件一律拒绝。
 export type PlanSpecInput = { project: string; spec: string };
@@ -152,9 +159,10 @@ export type XaBridge = {
   // 打开 Task Spec（docs/tasks/TASK-006.md）：只交项目名和仓库内相对路径，主进程解析出真实文件再打开；
   // 路径不合法或仓库里没有就报中文原因。窗口没有打开任意文件的入口。
   planOpenSpec(input: PlanSpecInput): Promise<void>;
-  queueConsentRead(): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
-  queueConsentRecord(input: { confirmed: true; request: string; scope: QueueConsentScope; activation?: QueueActivation }): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
-  queueConsentRevoke(id: string): Promise<{ enabled: false; activation: 'blocked'; records: QueueConsent[] }>;
+  queueConsentRead(): Promise<QueueConsentWindow>;
+  queueConsentRecord(input: { confirmed: true; request: string; scope: QueueConsentScope; activation?: QueueActivation }): Promise<QueueConsentWindow>;
+  queueConsentPause(id: string): Promise<QueueConsentWindow>;
+  queueConsentRevoke(id: string): Promise<QueueConsentWindow>;
   autopilotStart(input: AutopilotInput): Promise<string>;
   autopilotStop(id: string): Promise<void>;
   feishuStatus(): Promise<FeishuStatus>;

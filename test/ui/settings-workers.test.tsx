@@ -51,7 +51,7 @@ test('按厂家分组（Codex、Grok、Cursor、Kimi、Claude Code、DeepSeek）
   ];
   setup({ view }); await ready();
   // 分页：通用、选手与模型、看板颜色
-  expect(within(screen.getByRole('tablist', { name: '设置分页' })).getAllByRole('tab').map(t => t.textContent)).toEqual(['通用', '项目', '选手与模型', '通知', '联网', '看板颜色', '接入 AI']);
+  expect(within(screen.getByRole('tablist', { name: '设置分页' })).getAllByRole('tab').map(t => t.textContent)).toEqual(['通用', '项目', '无人看守', '选手与模型', '通知', '联网', '看板颜色', '接入 AI']);
   // 分组：按 roster 首次出现的顺序，Cursor 三个模型在同一组
   const groups = [...document.querySelectorAll<HTMLElement>('.setting-group')].filter(g => g.getAttribute('aria-label')); // 最上面的“派活限制”不是厂家组
   expect(groups.map(g => g.getAttribute('aria-label'))).toEqual(['Codex', 'Grok', 'Cursor', 'Kimi Code', 'Claude Code', 'DeepSeek']);

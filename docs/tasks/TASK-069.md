@@ -1,7 +1,7 @@
 # TASK-069 — 桌面应用里的无人看守授权页
 
 - handoff_contract: `1`
-- status: `DRAFT`
+- status: `PASSED_WITH_NOTES`
 - priority: `P1`
 - difficulty: `Medium`
 - dependencies: `TASK-043[PASSED|PASSED_WITH_NOTES]`
@@ -30,6 +30,8 @@
 ## 依赖与排序
 TASK-043 先定好授权记录的字段和核心规则，本任务再做界面。
 
+2026-12-04 带备注收口。Cursor 交付代码，负责人在临时登记处验过类型、定向核心、全量界面和真实 Electron 替身窗口。截图已进入本机发布验收清单。第三轮仅同步界面测试，复跑核心有一项通道探测超时，已交 TASK-058 复测。[第三轮复审](../reviews/TASK-069/attempt-03.md)
+
 ## 主要接口
 - `docs/ui-spec.md`
 - `app/renderer/`（授权页组件、所在页面）
@@ -40,5 +42,5 @@ TASK-043 先定好授权记录的字段和核心规则，本任务再做界面�
 授权只能主人在桌面给；负责人和命令行只能收紧（暂停、撤销），不能放宽。
 
 ## 微批边界
-- expected_primary_files: `4–5`
-- exception_reason: `规范、页面组件、桥参数检查和界面测试要一起完成，否则会出现界面能点、桥不认，或者没有规范的界面。`
+- expected_primary_files: `6`
+- exception_reason: `设置接线和页面、主进程与共享类型、预加载、复用分支校验的只读候选必须一并就绪；规范、定向测试和冒烟名单随验收整理。`

@@ -1,7 +1,8 @@
-import { readQueueConsents, recordQueueConsent, revokeQueueConsent } from '../../src/core/queue-consent.ts';
+import { readQueueConsents, recordQueueConsent, pauseQueueConsent, revokeQueueConsent } from '../../src/core/queue-consent.ts';
+import type { QueueConsent } from '../../src/core/queue-consent.ts';
 import { startAutopilot, stopAutopilot } from '../../src/core/autopilot-engine.ts';
 import { safeName } from '../../src/core/paths.ts';
-import type { AutopilotInput } from '../shared/ipc.ts';
+import type { AutopilotInput, QueueBranchCandidate, QueueConsentRecordView, QueueConsentWindow, QueueRunView } from '../shared/ipc.ts';
 import { redactText } from '../../src/core/autopilot-diagnosis.ts';
 import { trustedLead } from '../../src/core/lead-runtime.ts';
 
@@ -40,27 +41,106 @@ export function autopilotActions(refresh: () => Promise<void>, deps = { start: s
   };
 }
 
-// 专门同意记录通道；没有start依赖，不把保存范围视为开放派发。
-export function queueConsentActions(refresh: () => Promise<void>, deps = { read: readQueueConsents, record: recordQueueConsent, revoke: revokeQueueConsent }) {
+const ACTIVE_RUNS = ['planning', 'executing', 'reviewing', 'verifying', 'diagnosing', 'recovering'] as const;
+export type QueueRunInput = { id: string; project: string; taskId: string; state: string; queued: boolean; authorizationId: string };
+type ConsentView = { enabled: false; activation: 'blocked'; records: QueueConsent[] };
+
+function slimRecord(record: QueueConsent): QueueConsentRecordView {
+  const scope = record.scope;
+  const view: QueueConsentRecordView = {
+    id: record.id, at: record.at,
+    scope: { projects: [...scope.projects], concurrency: scope.concurrency, attempts: scope.attempts, minutes: scope.minutes,
+      writers: [...scope.writers], reviewers: [...scope.reviewers], expires: scope.expires, stopOnError: true },
+  };
+  if (record.activation) view.activation = { allowDraft: record.activation.allowDraft, network: record.activation.network,
+    projects: record.activation.projects.map(item => ({ project: item.project, branch: item.branch, base: item.base })) };
+  if (record.pausedAt) view.pausedAt = record.pausedAt;
+  if (record.revokedAt) view.revokedAt = record.revokedAt;
+  return view;
+}
+
+export function presentQueueRuns(records: Pick<QueueConsent, 'id' | 'activation' | 'pausedAt' | 'revokedAt' | 'scope'>[], runs: QueueRunInput[], now = Date.now()): QueueRunView[] {
+  const current = new Set(records.filter(record => record.activation && !record.pausedAt && !record.revokedAt && Date.parse(record.scope.expires) > now).map(record => record.id));
+  const out: QueueRunView[] = [];
+  for (const run of runs) {
+    if (!ACTIVE_RUNS.includes(run.state as typeof ACTIVE_RUNS[number])) continue;
+    if (!run.id || !run.project || !run.taskId) continue;
+    out.push({ id: run.id, project: run.project, taskId: run.taskId, state: run.state as QueueRunView['state'],
+      kind: run.queued ? current.has(run.authorizationId) ? 'current' : 'wrapup' : 'single' });
+  }
+  return out;
+}
+
+// 窗口只看授权字段、分支候选和运行分类。仓库路径、指纹、请求号和领取原文留在桥内。
+export function presentQueueConsent(raw: ConsentView, extra: { candidates: QueueBranchCandidate[]; runs: QueueRunInput[]; networkAllowed: boolean }, now = Date.now()): QueueConsentWindow {
   return {
-    async read(args: unknown[]) {
-      if (args.length) throw new Error('读取队列同意不需要参数。');
-      return deps.read();
+    enabled: false, activation: 'blocked', records: raw.records.map(slimRecord),
+    candidates: extra.candidates.map(item => ({ name: item.name, branch: item.branch, base: item.base })),
+    runs: presentQueueRuns(raw.records, extra.runs, now), networkAllowed: extra.networkAllowed === true,
+  };
+}
+
+function activationNeedsLead(scope: unknown) {
+  const reviewers = scope && typeof scope === 'object' && !Array.isArray(scope) ? (scope as { reviewers?: unknown }).reviewers : undefined;
+  if (!Array.isArray(reviewers) || !reviewers.some(item => typeof item === 'string' && trustedLead(item))) throw new Error('新的无人看守授权必须选择独立的受信负责人。');
+}
+
+// 读、存、暂停、撤销的失败在桥上收口。系统读写和坏 JSON 只留短句，不附带原来的异常；
+// 带路径、文件片段或凭据的文字整段换成同一句。普通校验的中文理由仍用既有脱敏结果。
+const QUEUE_CONSENT_SAFE = '队列同意没有完成。';
+const QUEUE_ERRNO = /\b(?:ENOENT|EACCES|EPERM|EIO|ENOTDIR|EISDIR|EBUSY|EINVAL|ENOSPC|EROFS|ELOOP|EMFILE|ENFILE|ENOTEMPTY|EEXIST|ENAMETOOLONG|EAGAIN|EBADF)\b/;
+function queueConsentInternal(text: string): boolean {
+  return text.includes('/') || text.includes('\\') || QUEUE_ERRNO.test(text) || /\n\s+at /.test(text) || /[{}]/.test(text) || text.includes('[已隐去]');
+}
+function isQueueIoError(error: Error): boolean {
+  const err = error as NodeJS.ErrnoException;
+  return typeof err.code === 'string' && /^[A-Z][A-Z0-9]*$/.test(err.code)
+    && (typeof err.syscall === 'string' || typeof err.path === 'string' || typeof err.errno === 'number');
+}
+function queueConsentFailure(error: unknown): Error {
+  if (!(error instanceof Error) || error instanceof SyntaxError || isQueueIoError(error)) return new Error(QUEUE_CONSENT_SAFE);
+  const message = error.message;
+  const kept = redactText(message, 300);
+  const full = redactText(message, message.length + 32);
+  if (!kept || queueConsentInternal(message) || queueConsentInternal(kept) || queueConsentInternal(full)) return new Error(QUEUE_CONSENT_SAFE);
+  return new Error(kept);
+}
+
+// 专门同意记录通道；没有start依赖，不把保存范围视为开放派发。
+export function queueConsentActions(refresh: () => Promise<void>, deps = { read: readQueueConsents, record: recordQueueConsent, revoke: revokeQueueConsent, pause: pauseQueueConsent }) {
+  const run = <T>(fn: () => Promise<T>) => fn().catch((error: unknown) => { throw queueConsentFailure(error); });
+  return {
+    read(args: unknown[]) {
+      return run(async () => {
+        if (args.length) throw new Error('读取队列同意不需要参数。');
+        return deps.read();
+      });
     },
-    async record(args: unknown[]) {
-      const v = args[0];
-      const names = v && typeof v === 'object' && !Array.isArray(v) ? Object.keys(v) : [];
-      if (args.length !== 1 || names.some(k => !['confirmed', 'request', 'scope', 'activation'].includes(k))
-        || !names.includes('confirmed') || !names.includes('request') || !names.includes('scope')
-        || names.length !== (names.includes('activation') ? 4 : 3)
-        || (v as { confirmed?: unknown }).confirmed !== true) throw new Error('请明确确认队列项目、预算和停止条件。');
-      const { request, scope } = v as { request: unknown; scope: unknown };
-      const payload = names.includes('activation') ? { request, scope, activation: (v as { activation: unknown }).activation } : { request, scope };
-      const result = await deps.record(payload); await refresh().catch(() => {}); return result;
+    record(args: unknown[]) {
+      return run(async () => {
+        const v = args[0];
+        const names = v && typeof v === 'object' && !Array.isArray(v) ? Object.keys(v) : [];
+        if (args.length !== 1 || names.some(k => !['confirmed', 'request', 'scope', 'activation'].includes(k))
+          || !names.includes('confirmed') || !names.includes('request') || !names.includes('scope')
+          || names.length !== (names.includes('activation') ? 4 : 3)
+          || (v as { confirmed?: unknown }).confirmed !== true) throw new Error('请明确确认队列项目、预算和停止条件。');
+        const { request, scope } = v as { request: unknown; scope: unknown };
+        if (names.includes('activation')) activationNeedsLead(scope);
+        const payload = names.includes('activation') ? { request, scope, activation: (v as { activation: unknown }).activation } : { request, scope };
+        const result = await deps.record(payload); await refresh().catch(() => {}); return result;
+      });
     },
-    async revoke(args: unknown[]) {
-      if (args.length !== 1) throw new Error('撤销队列同意需要一个编号。');
-      const result = await deps.revoke(args[0]); await refresh().catch(() => {}); return result;
+    pause(args: unknown[]) {
+      return run(async () => {
+        if (args.length !== 1) throw new Error('暂停队列同意需要一个编号。');
+        const result = await deps.pause(args[0]); await refresh().catch(() => {}); return result;
+      });
+    },
+    revoke(args: unknown[]) {
+      return run(async () => {
+        if (args.length !== 1) throw new Error('撤销队列同意需要一个编号。');
+        const result = await deps.revoke(args[0]); await refresh().catch(() => {}); return result;
+      });
     },
   };
 }

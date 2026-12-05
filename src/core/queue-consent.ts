@@ -4,13 +4,14 @@ import { lstat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { paths } from './paths.ts';
 import { hasCode, readJson, withLock, writeJson } from './fsx.ts';
-import { findProject } from './project.ts';
+import { findProject, listProjects } from './project.ts';
 import { readSettings } from './settings.ts';
 import { checkChoice } from './policy.ts';
 import { selection } from './workers.ts';
 import { git } from './worktree.ts';
 import { samePath } from './platform.ts';
 
+export type QueueBranchCandidate = { name: string; branch: string; base: string };
 export type QueueConsentScope = { projects: string[]; concurrency: number; attempts: number; minutes: number;
   writers: string[]; reviewers: string[]; expires: string; stopOnError: true };
 export type QueueActivation = { allowDraft: boolean; network: boolean; projects: { project: string; branch: string; base: string }[] };
@@ -59,6 +60,26 @@ function parseActivation(value: unknown, projects: string[]): QueueActivation {
 }
 function consentFingerprint(scope: QueueConsentScope, repos: QueueConsent['repos'], activation?: QueueActivation): string {
   return hash(activation ? { scope, repos, activation } : { scope, repos });
+}
+// 设置页只读候选：项目名、当前本地分支、真实头提交。归档、无分支、读不到的仓库都不出现。
+export async function queueConsentCandidates(): Promise<QueueBranchCandidate[]> {
+  let projects: { name: string; repo: string }[] = [], archived = new Set<string>();
+  try {
+    projects = await listProjects();
+    archived = new Set((await readSettings()).archivedProjects);
+  } catch { return []; }
+  const found: QueueBranchCandidate[] = [];
+  for (const project of projects) {
+    if (archived.has(project.name) || found.some(item => item.name === project.name)) continue;
+    let repo = '', branch = '';
+    try { repo = await realpath(project.repo); } catch { continue; }
+    try { branch = (await git(repo, ['symbolic-ref', '--short', 'HEAD'])).trim(); } catch { continue; }
+    if (!localBranch(branch)) continue;
+    const base = await branchTip(repo, branch);
+    if (!base) continue;
+    found.push({ name: project.name, branch, base });
+  }
+  return found;
 }
 // 只核对 refs/heads/<branch> 这一条。rev-parse 会退到 refs/tags 下的同名引用。
 async function branchTip(repo: string, branch: string): Promise<string> {

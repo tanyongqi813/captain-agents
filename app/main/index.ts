@@ -25,9 +25,12 @@ import { jobActions, quotaRefreshHandler, quotaRefresher, settingsActions, teamA
 import { noticeTitle, notificationTracker } from './notifications.ts';
 import type { Notice } from './notifications.ts';
 import { feishuCredentialStore, feishuNotificationScheduler } from './feishu-notifications.ts';
-import { autopilotActions, queueConsentActions } from './autopilot-bridge.ts';
+import { autopilotActions, presentQueueConsent, queueConsentActions } from './autopilot-bridge.ts';
 import { channelProbeActions } from './channel-probe-bridge.ts';
-import { readQueueStatus, scanQueue } from '../../src/core/queue-runtime.ts';
+import type { QueueRunInput } from './autopilot-bridge.ts';
+import { isActiveState, listAutopilots } from '../../src/core/autopilot.ts';
+import { queueConsentCandidates } from '../../src/core/queue-consent.ts';
+import { scanQueue } from '../../src/core/queue-runtime.ts';
 import { feishuActions } from './feishu-bridge.ts';
 import { createTray } from './tray.ts';
 import { readIcon } from './icons.ts';
@@ -263,11 +266,23 @@ else {
       queueWork = scanQueue().then(() => {}).catch(console.error).finally(() => { queueWork = undefined; });
     };
     const queueConsents = queueConsentActions(async () => { pollQueue(); publish(await readDesktopView()); });
-    ipcMain.handle(channels.queueConsentRead, async (event, ...args: unknown[]) => {
-      guard(event); return { ...await queueConsents.read(args), projects: await readQueueStatus() };
-    });
-    ipcMain.handle(channels.queueConsentRecord, (event, ...args: unknown[]) => { guard(event); return queueConsents.record(args); });
-    ipcMain.handle(channels.queueConsentRevoke, (event, ...args: unknown[]) => { guard(event); return queueConsents.revoke(args); });
+    const showQueue = async (raw: Awaited<ReturnType<typeof queueConsents.read>>) => {
+      const extra = { networkAllowed: false, candidates: [] as Awaited<ReturnType<typeof queueConsentCandidates>>, runs: [] as QueueRunInput[] };
+      try {
+        extra.networkAllowed = (await readSettings()).networkAllowed;
+        extra.candidates = await queueConsentCandidates();
+        const listed = await listAutopilots();
+        extra.runs = listed.runs.filter(run => isActiveState(run.state)).map(run => ({
+          id: run.id, project: run.project, taskId: run.taskId, state: run.state,
+          queued: run.queue !== undefined, authorizationId: run.queue?.claim.authorizationId ?? '',
+        }));
+      } catch { /* 投影失败时不把路径、底层错误或登记原文送进窗口。 */ }
+      return presentQueueConsent(raw, extra);
+    };
+    ipcMain.handle(channels.queueConsentRead, async (event, ...args: unknown[]) => { guard(event); return showQueue(await queueConsents.read(args)); });
+    ipcMain.handle(channels.queueConsentRecord, async (event, ...args: unknown[]) => { guard(event); return showQueue(await queueConsents.record(args)); });
+    ipcMain.handle(channels.queueConsentPause, async (event, ...args: unknown[]) => { guard(event); return showQueue(await queueConsents.pause(args)); });
+    ipcMain.handle(channels.queueConsentRevoke, async (event, ...args: unknown[]) => { guard(event); return showQueue(await queueConsents.revoke(args)); });
     const autopilots = autopilotActions(async () => publish(await readDesktopView()));
     ipcMain.handle(channels.autopilotStart, (event, ...args: unknown[]) => { guard(event); return autopilots.start(args); });
     ipcMain.handle(channels.autopilotStop, (event, ...args: unknown[]) => { guard(event); return autopilots.stop(args); });

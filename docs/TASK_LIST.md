@@ -61,7 +61,7 @@
 | [TASK-055](tasks/TASK-055.md) | 成本资料页面与专用桥迁入主仓（主人已取消） | BLOCKED | P1 | High | TASK-053 | none |
 | [TASK-056](tasks/TASK-056.md) | 本地预算双账本接入派发与运行（主人已取消） | BLOCKED | P1 | High | TASK-055 | none |
 | [TASK-057](tasks/TASK-057.md) | Cursor 停滞看管接入生产 | PASSED_WITH_NOTES | P1 | High | TASK-053 | none |
-| [TASK-058](tasks/TASK-058.md) | 通道探测手动入口与审批时钟 | DRAFT | P2 | Medium | TASK-053 | none |
+| [TASK-058](tasks/TASK-058.md) | 通道探测手动入口与审批时钟 | PASSED_WITH_NOTES | P2 | Medium | TASK-053 | none |
 | [TASK-059](tasks/TASK-059.md) | 命令行按执行胶囊派活 | PASSED_WITH_NOTES | P1 | Medium | TASK-053 | none |
 | [TASK-060](tasks/TASK-060.md) | Claude Code 选手真机探针 | PASSED_WITH_NOTES | P1 | High | none | none |
 | [TASK-061](tasks/TASK-061.md) | Claude Code 选手接入 | PASSED_WITH_NOTES | P1 | High | TASK-060, TASK-053 | none |
@@ -72,7 +72,7 @@
 | [TASK-066](tasks/TASK-066.md) | 按胶囊派活可以选派活起点 | PASSED | P2 | Medium | none | none |
 | [TASK-067](tasks/TASK-067.md) | Claude Code 选手登录、续接与设置页名单修正 | PASSED_WITH_NOTES | P1 | Medium | TASK-061 | none |
 | [TASK-068](tasks/TASK-068.md) | Codex 额度显示读到旧数据 | PASSED_WITH_NOTES | P2 | Medium | none | none |
-| [TASK-069](tasks/TASK-069.md) | 桌面应用里的无人看守授权页 | DRAFT | P1 | Medium | TASK-043 | none |
+| [TASK-069](tasks/TASK-069.md) | 桌面应用里的无人看守授权页 | PASSED_WITH_NOTES | P1 | Medium | TASK-043 | none |
 | [TASK-070](tasks/TASK-070.md) | 桌面选择缺省自动负责人 | PASSED_WITH_NOTES | P1 | Medium | TASK-062 | none |
 | [TASK-071](tasks/TASK-071.md) | 缺省自动负责人设置回归预期 | PASSED_WITH_NOTES | P1 | Low | TASK-062 | none |
 | [TASK-072](tasks/TASK-072.md) | 桌面设置 Cursor 停滞处理 | PASSED_WITH_NOTES | P1 | Medium | TASK-057 | none |
