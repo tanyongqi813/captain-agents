@@ -1,5 +1,5 @@
 // 可信手动控制面的持久单次门；不是身份鉴权，也不授予网络/凭据/隔离权限。
-// 当前无应用/CLI消费者。真实适配器必须在原有安全准备与人工批准之后才调用。
+// 桌面离线探测只在主人确认后调用，生产不传时间。真实适配器必须在原有安全准备与人工批准之后才调用。
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
@@ -46,14 +46,25 @@ export async function issueProbeApproval(store: string, input: ProbeInvocation, 
 }
 
 export async function runApprovedChannelProbe(store: string, token: string | null, input: ProbeInvocation, action: { trigger: 'manual' },
-  run: typeof runChannelProbe = runChannelProbe, now = Date.now()): Promise<ProbeReport> {
+  run: typeof runChannelProbe = runChannelProbe, now?: number): Promise<ProbeReport> {
   const frozen = snapshot(input);
-  if (!token || action?.trigger !== 'manual' || !Number.isSafeInteger(now) || now < 0) throw denied();
-  // 注入的合成时间是独立时钟，不把真实读写耗时叠加上去；生产时钟则在每个启动门重新核验。
-  const wallBegan = Date.now(), tracksWall = Math.abs(wallBegan - now) <= 1000;
+  if (!token || action?.trigger !== 'manual' || (now !== undefined && (!Number.isSafeInteger(now) || now < 0))) throw denied();
+  // 只有调用方显式传入 now 才使用独立测试时钟，不看它和墙钟差多少。
+  // 生产入口只采样一次墙钟作为上一时间；之后每道门重新采样，倒退、未到签发、已经到期或走过有效时限都拒绝。
+  const explicit = now;
+  const monoOrigin = performance.now();
+  const openedAt = explicit === undefined ? Date.now() : explicit;
+  if (!Number.isSafeInteger(openedAt) || openedAt < 0) throw denied();
+  let seenWall = openedAt, seenMono = monoOrigin;
   const assertLive = (approval: Approval) => {
-    const current = tracksWall ? Date.now() : now;
-    if (!Number.isSafeInteger(current) || current < approval.issued || current >= approval.expires) throw denied();
+    if (explicit !== undefined) {
+      if (explicit < approval.issued || explicit >= approval.expires) throw denied();
+      return;
+    }
+    const wall = Date.now(), mono = performance.now(), limit = approval.expires - approval.issued;
+    if (!Number.isSafeInteger(wall) || wall < seenWall || wall < approval.issued || wall >= approval.expires
+      || !Number.isFinite(mono) || mono < seenMono || mono - monoOrigin >= limit) throw denied();
+    seenWall = wall; seenMono = mono;
   };
   const { file, lock } = location(store, token);
   let consumed: Approval | undefined;

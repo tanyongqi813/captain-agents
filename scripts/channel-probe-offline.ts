@@ -1,8 +1,8 @@
 // 只运行受控Node替身，不接受真实命令/模型或凭据参数。
-import { runChannelProbe } from '../src/core/channel-probe.ts';
+import { PROBE_READBACK, runChannelProbe } from '../src/core/channel-probe.ts';
 
 const cases: Record<string, string> = {
-  success: `const value=require('node:fs').readFileSync('probe-input.txt','utf8').trim();console.log(JSON.stringify({type:'result',result:value}));`,
+  success: PROBE_READBACK,
   silent: '',
   started: `console.log(JSON.stringify({type:'tool_call',subtype:'started'}));setInterval(()=>{},1000);`,
   hang: `setInterval(()=>{},1000);`,

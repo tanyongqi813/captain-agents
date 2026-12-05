@@ -26,6 +26,7 @@ import { noticeTitle, notificationTracker } from './notifications.ts';
 import type { Notice } from './notifications.ts';
 import { feishuCredentialStore, feishuNotificationScheduler } from './feishu-notifications.ts';
 import { autopilotActions, queueConsentActions } from './autopilot-bridge.ts';
+import { channelProbeActions } from './channel-probe-bridge.ts';
 import { readQueueStatus, scanQueue } from '../../src/core/queue-runtime.ts';
 import { feishuActions } from './feishu-bridge.ts';
 import { createTray } from './tray.ts';
@@ -221,10 +222,12 @@ async function openWindow() {
 
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
+  const probes = channelProbeActions();
   app.on('second-instance', () => { void app.whenReady().then(openWindow).catch(console.error); });
   app.on('activate', () => { void openWindow().catch(console.error); });
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
   app.on('before-quit', event => {
+    probes.stop();
     closeWatch?.();
     modelSchedule?.stop();
     catalogLoop?.stop();
@@ -242,7 +245,7 @@ else {
         const bounds = window.getNormalBounds();
         saving = saving.then(() => saveBounds(app.getPath('userData'), bounds)).catch(console.error);
       }
-      void Promise.all([saving, notificationWork, ownerNotifier?.settled(), queueWork]).finally(() => app.quit());
+      void Promise.all([saving, notificationWork, ownerNotifier?.settled(), queueWork, probes.settled()]).finally(() => app.quit());
     }
   });
   void app.whenReady().then(async () => {
@@ -301,6 +304,7 @@ else {
     const guard = (event: Electron.IpcMainInvokeEvent) => {
       if (!trustedSender(event, window, pageUrl)) throw new Error('不允许的请求来源。');
     };
+    ipcMain.handle(channels.channelProbe, (event, ...args: unknown[]) => { guard(event); return probes.run(args); });
     // 项目登记：原生目录选择只交回展示数据和一次性令牌；仓库路径由后台记住，窗口交不进任何路径。
     // 系统选择器用的是 Electron 的 dialog（macOS 和 Windows 都是系统原生的），取消不算错误。
     let choosing = false;

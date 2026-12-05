@@ -14,6 +14,7 @@ const bridge: XaBridge = {
   queueConsentRevoke: (...args: unknown[]) => ipcRenderer.invoke(channels.queueConsentRevoke, ...args),
   autopilotStart: (...args: unknown[]) => ipcRenderer.invoke(channels.autopilotStart, ...args),
   autopilotStop: (...args: unknown[]) => ipcRenderer.invoke(channels.autopilotStop, ...args),
+  channelProbe: (...args: unknown[]) => ipcRenderer.invoke(channels.channelProbe, ...args),
   cliStatus: (...args: unknown[]) => ipcRenderer.invoke(channels.cliStatus, ...args),
   cliInstall: (...args: unknown[]) => ipcRenderer.invoke(channels.cliInstall, ...args),
   isolationFix: (...args: unknown[]) => ipcRenderer.invoke(channels.isolationFix, ...args),

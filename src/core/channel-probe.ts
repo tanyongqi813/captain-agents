@@ -8,6 +8,8 @@ import { assertTreeControl, treeSpawn, processSince, killTree, isWindows } from 
 
 export const PROBE_FILE = 'probe-input.txt';
 export const PROBE_CONTENT = 'probe-read-v1';
+// 固定离线替身：只读本次临时目录里的样例文件，再把读到的内容回传。命令行和桌面共用这一份。
+export const PROBE_READBACK = `const value=require('node:fs').readFileSync(${JSON.stringify(PROBE_FILE)},'utf8').trim();console.log(JSON.stringify({type:'result',result:value}));`;
 export type ProbeReport = {
   outcome: 'success' | 'failed' | 'timeout' | 'output_limit' | 'launch_failed';
   startedAt: string; endedAt: string; exitCode: number | null;

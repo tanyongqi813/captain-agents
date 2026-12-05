@@ -29,6 +29,7 @@ export const channels = {
   quotaRefresh: 'xa:quota-refresh', copyIntro: 'xa:copy-intro',
   connectStatus: 'xa:connect-status', connect: 'xa:connect', disconnect: 'xa:disconnect',
   networkAllowed: 'xa:network-allowed',
+  channelProbe: 'xa:channel-probe',
   modelsRefresh: 'xa:models-refresh', modelsKeep: 'xa:models-keep', modelsAdd: 'xa:models-add',
 } as const;
 export type UpdateState =
@@ -160,4 +161,11 @@ export type XaBridge = {
   feishuConnect(input: { webhook: string; secret?: string }): Promise<FeishuStatus>;
   feishuTest(): Promise<FeishuStatus>;
   feishuDisconnect(): Promise<FeishuStatus>;
+  // 离线通道探测：只接收确认形状。不接收命令、路径、账户、审批令牌或原始输出。
+  channelProbe(input: { confirmed: true }): Promise<ChannelProbeView>;
+};
+export type ChannelProbeView = {
+  outcome: 'success' | 'failed' | 'timeout';
+  firstEventMs: number | null;
+  resultMs: number | null;
 };

@@ -15,6 +15,8 @@ import { policyOf, WorkerSettings } from './WorkerSettings.tsx';
 import { CliSettings, IsolationSettings, PlaceSettings, UpdateSettings } from './Update.tsx';
 import { NetworkSettings } from './NetworkSettings.tsx';
 import { FeishuSettings } from './FeishuSettings.tsx';
+import { QueueConsentSettings } from './QueueConsentSettings.tsx';
+import { ChannelProbeSettings } from './ChannelProbeSettings.tsx';
 
 type Who = keyof Values['workers'];
 // 界面先显示的新值：选手的改动按选手合并，其余整项替换。
@@ -137,7 +139,7 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
       if (mounted.current) setError('没能保存：' + errorReason(e));
     } finally { if (mounted.current) setNetworkSaving(false); }
   };
-  const pages = [{ id: 'general', label: '通用' }, ...(view ? [{ id: 'projects', label: '项目' }, { id: 'workers', label: '选手与模型' }] : []), { id: 'notifications', label: '通知' }, { id: 'network', label: '联网' }, { id: 'colors', label: '看板颜色' }, { id: 'intro', label: '接入 AI' }];
+  const pages = [{ id: 'general', label: '通用' }, ...(view ? [{ id: 'projects', label: '项目' }, { id: 'queue', label: '无人看守' }, { id: 'workers', label: '选手与模型' }] : []), { id: 'notifications', label: '通知' }, { id: 'network', label: '联网' }, { id: 'colors', label: '看板颜色' }, { id: 'intro', label: '接入 AI' }];
   const page = pages.find(p => p.id === remembered)?.id ?? 'general';
   return <Modal size="lg" flush label="设置" title="设置" onClose={close}>
     <SideNavLayout label="设置分页" items={pages} value={page} onChange={id => { setRemembered(id); rememberPage(id); }}>
@@ -147,7 +149,9 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
           <SettingRow title="外观" note="选了立刻生效" group><Segmented label="外观" items={APPEARANCES} value={values.appearance} onChange={id => void save({ appearance: id as Values['appearance'] })} /></SettingRow>
           {([
           ['keepAwake', '有活在跑时不让电脑自动休眠', '合上盖子仍会休眠'], ['notifications', '系统通知', undefined], ['openAtLogin', '开机自动启动', `登录后自动在${TRAY}出现`],
-        ] as const).map(([key, label, note]) => <SettingRow key={key} title={label} note={note}><Switch label={label} checked={values[key]} onChange={next => void save({ [key]: next })} /></SettingRow>)}</SettingGroup>
+        ] as const).map(([key, label, note]) => <SettingRow key={key} title={label} note={note}><Switch label={label} checked={values[key]} onChange={next => void save({ [key]: next })} /></SettingRow>)}
+          <ChannelProbeSettings />
+        </SettingGroup>
         <SettingGroup head="存储">
           <SettingRow title="自动清理旧日志" note={SLIM_NOTE(values.storage.days)}><Switch label="自动清理旧日志" checked={values.storage.slim} onChange={slim => storage({ slim })} /></SettingRow>
           <SettingRow title="多少天后清理" group><Segmented label="多少天后清理" disabled={!values.storage.slim} items={SLIM_CHOICES.map(d => ({ id: String(d), label: d + ' 天' }))} value={String(values.storage.days)}
@@ -182,6 +186,7 @@ export function Settings({ close, view, notify }: { close(): void; view?: Pick<V
             }} />
         </>}
         {page === 'projects' && view && <ProjectSettings projects={view.projects} notify={text => notify?.(text)} />}
+        {page === 'queue' && view && <QueueConsentSettings view={view} workers={values.workers} />}
         {page === 'network' && <NetworkSettings allowed={values.networkAllowed} saving={networkSaving} setAllowed={on => void allowNetwork(on)} />}
         {page === 'notifications' && <><SettingGroup><SettingRow title="系统通知"><Switch label="系统通知" checked={values.notifications} onChange={notifications => void save({ notifications })} /></SettingRow></SettingGroup><FeishuSettings /></>}
         {page === 'intro' && <IntroPane />}

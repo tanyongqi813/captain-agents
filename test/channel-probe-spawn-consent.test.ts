@@ -20,7 +20,7 @@ test('消费后异步准备跨过有效期，实际spawn门拒绝且无选手', 
   const token = await issueProbeApproval(c.dir, c.input, manual, 1000);
   await assert.rejects(runApprovedChannelProbe(c.dir, token, c.input, manual, async (cmd, opts) => {
     wall = 301000; return runChannelProbe(cmd, opts);
-  }, 1000));
+  }));
   await assert.rejects(access(c.marker));
   const file = (await readdir(c.dir)).find(f => f.endsWith('.json'))!;
   assert.equal(JSON.parse(await readFile(join(c.dir, file), 'utf8')).state, 'consumed');
